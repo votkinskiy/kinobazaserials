@@ -17,6 +17,7 @@ MAIN_CHANNEL_ID = None               # Например: -1009876543210
 MAIN_CHANNEL_URL = "https://t.me/ваш_канал_витрина"
 
 DELETE_AFTER_SECONDS = 86400          # Удалить видео через 30 минут (для теста поставьте 20)
+router = Router()
 # =============================================
 
 bot = Bot(token=BOT_TOKEN)
