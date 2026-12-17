@@ -16,33 +16,47 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 STORAGE_CHANNEL_ID = -1005965413851  # ID закрытого канала-базы с видео
 ADMIN_IDS = {977311156}              # Ваш Telegram ID (можно несколько через запятую)
 
+# Если нужна проверка подписки на витрину — заполните обе строки ниже.
+# Если проверка НЕ нужна — оставьте MAIN_CHANNEL_ID = None
 MAIN_CHANNEL_ID = None
 MAIN_CHANNEL_URL = "https://t.me/ваш_канал_витрина"
 
 DELETE_AFTER_SECONDS = 86400         # Удалить видео через 24 часа
 
-DB_PATH = Path(__file__).resolve().parent / "series.json"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "series.json"
+
 router = Router()
 # =============================================
 
+# Храним ID только текстовых сообщений, меню и команд пользователя.
+# Видео сюда НЕ добавляются — они удаляются строго по своему таймеру.
 service_messages: dict[int, list[int]] = defaultdict(list)
+SERIES_CACHE: dict[str, list[int]] = {}
 
 
 def load_series_db() -> dict[str, list[int]]:
-    if not DB_PATH.exists():
-        return {}
-    try:
-        data = json.loads(DB_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
-        return {}
+    if DB_PATH.exists():
+        try:
+            data = json.loads(DB_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                SERIES_CACHE.clear()
+                SERIES_CACHE.update({k: list(v) for k, v in data.items() if isinstance(v, list)})
+                return {k: list(v) for k, v in SERIES_CACHE.items()}
+        except (json.JSONDecodeError, OSError) as exc:
+            logging.error("Ошибка чтения %s: %s", DB_PATH, exc)
+    return {k: list(v) for k, v in SERIES_CACHE.items()}
 
 
 def save_series_db(data: dict[str, list[int]]) -> None:
+    SERIES_CACHE.clear()
+    SERIES_CACHE.update({k: list(v) for k, v in data.items()})
     DB_PATH.write_text(
         json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    logging.info("База сохранена в %s (сериалов: %d)", DB_PATH, len(data))
 
 
 def parse_episode_tokens(raw_text: str) -> list[int]:
@@ -175,7 +189,7 @@ async def admin_add_series(message: Message, command: CommandObject, bot: Bot) -
     try:
         save_series_db(db)
     except OSError as exc:
-        await message.answer(f"Ошибка сохранения series.json: {exc}")
+        await message.answer(f"Ошибка сохранения {DB_PATH}: {exc}")
         return
 
     me = await bot.get_me()
@@ -222,7 +236,12 @@ async def admin_del_series(message: Message, command: CommandObject) -> None:
         return
 
     del db[code]
-    save_series_db(db)
+    try:
+        save_series_db(db)
+    except OSError as exc:
+        await message.answer(f"Ошибка сохранения {DB_PATH}: {exc}")
+        return
+
     await message.answer(f"Сериал «{code}» удалён из базы.")
 
 
@@ -333,6 +352,8 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO)
     if not BOT_TOKEN:
         raise ValueError("Не задана переменная окружения BOT_TOKEN")
+
+    load_series_db()
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
