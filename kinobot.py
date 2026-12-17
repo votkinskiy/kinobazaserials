@@ -1,6 +1,7 @@
-import os
 import asyncio
 import json
+import logging
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -15,20 +16,14 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 STORAGE_CHANNEL_ID = -1005965413851  # ID закрытого канала-базы с видео
 ADMIN_IDS = {977311156}              # Ваш Telegram ID (можно несколько через запятую)
 
-# Если нужна проверка подписки на витрину — заполните обе строки ниже.
-# Если проверка НЕ нужна — оставьте MAIN_CHANNEL_ID = None
-MAIN_CHANNEL_ID = None               # Например: -1009876543210
+MAIN_CHANNEL_ID = None
 MAIN_CHANNEL_URL = "https://t.me/ваш_канал_витрина"
 
-DELETE_AFTER_SECONDS = 86400          # Удалить видео через 30 минут (для теста поставьте 20)
+DELETE_AFTER_SECONDS = 86400         # Удалить видео через 24 часа
 
 DB_PATH = Path(__file__).resolve().parent / "series.json"
 router = Router()
 # =============================================
-
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-
 
 service_messages: dict[int, list[int]] = defaultdict(list)
 
@@ -102,7 +97,7 @@ def parse_start_arg(arg: str) -> tuple[str, list[int]]:
     """Поддержка постоянных кодов из series.json и всех старых форматов ссылок."""
     clean = arg.strip().lower()
 
-    # 1. Сначала ищем постоянный код сериала в series.json
+    # 1. Постоянный код сериала из series.json
     series_db = load_series_db()
     if clean in series_db and series_db[clean]:
         return "series", series_db[clean]
@@ -177,7 +172,11 @@ async def admin_add_series(message: Message, command: CommandObject, bot: Bot) -
             added += 1
 
     db[code] = existing
-    save_series_db(db)
+    try:
+        save_series_db(db)
+    except OSError as exc:
+        await message.answer(f"Ошибка сохранения series.json: {exc}")
+        return
 
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start={code}"
@@ -331,6 +330,10 @@ async def handle_other_messages(message: Message, bot: Bot) -> None:
 
 
 async def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    if not BOT_TOKEN:
+        raise ValueError("Не задана переменная окружения BOT_TOKEN")
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
@@ -342,7 +345,6 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
 
 if __name__ == "__main__":
     asyncio.run(main())
