@@ -1,10 +1,10 @@
 import os
 import asyncio
-import logging
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, CommandObject
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+from collections import defaultdict
+from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import CommandObject, CommandStart
+from aiogram.types import Message
 
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -22,129 +22,122 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 
-async def is_subscribed(user_id: int) -> bool:
-    if not MAIN_CHANNEL_ID:
-        return True
+service_messages: dict[int, list[int]] = defaultdict(list)
+
+
+async def safe_delete(chat_id: int, message_id: int) -> None:
+    """Удаляет сообщение и игнорирует ошибку, если оно уже удалено."""
     try:
-        member = await bot.get_chat_member(chat_id=MAIN_CHANNEL_ID, user_id=user_id)
-        return member.status in ("member", "administrator", "creator")
-    except Exception as e:
-        logging.error(f"Ошибка проверки подписки (проверьте, что бот админ в витрине): {e}")
-        return False
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
 
 
-async def delete_later(chat_id: int, message_ids: list[int], delay: int):
+async def clear_old_messages(chat_id: int) -> None:
+    """Удаляет все предыдущие не-видео сообщения в чате."""
+    msg_ids = service_messages.pop(chat_id, [])
+    for msg_id in msg_ids:
+        await safe_delete(chat_id, msg_id)
+
+
+async def send_service_text(chat_id: int, text: str) -> Message:
+    """Отправляет текст и запоминает его ID для удаления при следующем действии."""
+    msg = await bot.send_message(chat_id=chat_id, text=text)
+    service_messages[chat_id].append(msg.message_id)
+    return msg
+
+
+async def delete_video_later(chat_id: int, message_id: int, delay: int) -> None:
+    """Отдельный таймер автоудаления для каждого отправленного видео."""
     await asyncio.sleep(delay)
-    for msg_id in message_ids:
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
+    await safe_delete(chat_id, message_id)
 
 
-async def send_protected_video(chat_id: int, video_msg_id: int, label: str = ""):
-    try:
-        sent_video = await bot.copy_message(
-            chat_id=chat_id,
-            from_chat_id=STORAGE_CHANNEL_ID,
-            message_id=video_msg_id,
-            protect_content=True  # Запрет пересылки, сохранения и скриншотов
-        )
-        prefix = f"{label} — " if label else ""
-        minutes = max(1, DELETE_AFTER_SECONDS // 60)
-        notice = await bot.send_message(
-            chat_id=chat_id,
-            text=f"{prefix}приятного просмотра! Видео автоматически удалится через {minutes} мин."
-        )
-        asyncio.create_task(
-            delete_later(chat_id, [sent_video.message_id, notice.message_id], DELETE_AFTER_SECONDS)
-        )
-    except Exception as e:
-        logging.error(f"Ошибка отправки видео {video_msg_id}: {e}")
-        await bot.send_message(chat_id=chat_id, text="Видео не найдено или временно недоступно.")
-
-
-async def handle_content(chat_id: int, user_id: int, arg: str):
-    # 1. Проверяем подписку, если включена
-    if not await is_subscribed(user_id):
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Подписаться на канал", url=MAIN_CHANNEL_URL)],
-            [InlineKeyboardButton(text="✅ Я подписался", callback_data=f"check:{arg}")]
-        ])
-        await bot.send_message(
-            chat_id=chat_id,
-            text="Чтобы смотреть фильмы и сериалы, сначала подпишитесь на наш основной канал:",
-            reply_markup=kb
-        )
-        return
-
-    # 2. Выдача одного фильма: ссылка вида ?start=m_15 или ?start=film_15
-    if arg.startswith(("m_", "film_")):
-        try:
-            msg_id = int(arg.split("_")[1])
-        except (IndexError, ValueError):
-            await bot.send_message(chat_id=chat_id, text="Некорректная ссылка на фильм.")
-            return
-        await send_protected_video(chat_id, msg_id)
-
-    # 3. Меню сериала: ссылка вида ?start=s_20_25 (сообщения с 20 по 25 включительно)
-    elif arg.startswith("s_"):
-        try:
-            _, start_str, end_str = arg.split("_")
-            start_id, end_id = int(start_str), int(end_str)
-            if start_id > end_id or (end_id - start_id) > 100:
-                raise ValueError
-        except ValueError:
-            await bot.send_message(chat_id=chat_id, text="Некорректная ссылка на сериал.")
-            return
-
-        builder = InlineKeyboardBuilder()
-        for idx, msg_id in enumerate(range(start_id, end_id + 1), start=1):
-            builder.button(text=f"Серия {idx}", callback_data=f"ep:{msg_id}:{idx}")
-        builder.adjust(3)  # По 3 кнопки в ряд
-
-        await bot.send_message(
-            chat_id=chat_id,
-            text="Выберите серию для просмотра:",
-            reply_markup=builder.as_markup()
-        )
-    else:
-        await bot.send_message(chat_id=chat_id, text="Откройте фильм или сериал по кнопке в нашем канале.")
-
-
-@dp.message(CommandStart(deep_link=True))
-async def start_with_arg(message: Message, command: CommandObject):
-    await handle_content(message.chat.id, message.from_user.id, command.args)
+def parse_message_ids(arg: str) -> list[int]:
+    """Разбирает один ID ('15') или диапазон серий ('15-20' / '15_20')."""
+    if "-" in arg or "_" in arg:
+        sep = "-" if "-" in arg else "_"
+        parts = arg.split(sep, maxsplit=1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            start, end = int(parts[0]), int(parts[1])
+            if start <= end and (end - start) <= 50:
+                return list(range(start, end + 1))
+    elif arg.isdigit():
+        return [int(arg)]
+    return []
 
 
 @dp.message(CommandStart())
-async def start_empty(message: Message):
-    await message.answer("Выберите нужный фильм или сериал в нашем основном канале и нажмите «Смотреть».")
+async def cmd_start(message: Message, command: CommandObject) -> None:
+    chat_id = message.chat.id
 
+    # 1. Удаляем все прошлые текстовые сообщения бота и команды пользователя
+    await clear_old_messages(chat_id)
 
-@dp.callback_query(F.data.startswith("check:"))
-async def check_sub_callback(callback: CallbackQuery):
-    arg = callback.data.split(":", 1)[1]
-    if await is_subscribed(callback.from_user.id):
-        await callback.message.delete()
-        await handle_content(callback.message.chat.id, callback.from_user.id, arg)
-    else:
-        await callback.answer("Вы ещё не подписались на канал!", show_alert=True)
+    # Запоминаем текущую команду /start, чтобы удалить её при следующем запросе
+    service_messages[chat_id].append(message.message_id)
 
-
-@dp.callback_query(F.data.startswith("ep:"))
-async def episode_callback(callback: CallbackQuery):
-    _, msg_id_str, ep_num = callback.data.split(":")
-    if not await is_subscribed(callback.from_user.id):
-        await callback.answer("Для просмотра нужно быть подписанным на основной канал.", show_alert=True)
+    args = command.args
+    if not args:
+        await send_service_text(
+            chat_id,
+            "Привет! Выберите фильм или сериал в основном канале и нажмите кнопку под постом.",
+        )
         return
-    await callback.answer(f"Загружаю {ep_num} серию...")
-    await send_protected_video(callback.message.chat.id, int(msg_id_str), label=f"Серия {ep_num}")
+
+    video_ids = parse_message_ids(args)
+    if not video_ids:
+        await send_service_text(chat_id, "Некорректная ссылка. Попробуйте перейти из канала ещё раз.")
+        return
+
+    sent_count = 0
+    for msg_id in video_ids:
+        try:
+            # 2. Копируем видео с защитой от пересылки и НЕ добавляем в service_messages
+            sent_video = await bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=STORAGE_CHANNEL_ID,
+                message_id=msg_id,
+                protect_content=True,
+            )
+            # 3. Запускаем независимый таймер удаления для этого видео
+            asyncio.create_task(
+                delete_video_later(chat_id, sent_video.message_id, DELETE_AFTER_SECONDS)
+            )
+            sent_count += 1
+            if len(video_ids) > 1:
+                await asyncio.sleep(0.3)
+        except TelegramBadRequest:
+            continue
+
+    if sent_count > 0:
+        minutes = max(1, DELETE_AFTER_SECONDS // 60)
+        await send_service_text(
+            chat_id,
+            f"Приятного просмотра! Видео автоматически удалится через {minutes} мин.",
+        )
+    else:
+        await send_service_text(chat_id, "Файл не найден в базе. Возможно, он был удалён.")
 
 
-async def main():
-    logging.basicConfig(level=logging.INFO)
+@dp.message()
+async def handle_other_messages(message: Message) -> None:
+    """Любой обычный текст от пользователя также очищает старые служебные сообщения."""
+    chat_id = message.chat.id
+    await clear_old_messages(chat_id)
+    service_messages[chat_id].append(message.message_id)
+    await send_service_text(
+        chat_id,
+        "Используйте кнопки в канале-витрине, чтобы открыть нужный фильм или сериал.",
+    )
+
+
+async def main() -> None:
     await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 
 
 if __name__ == "__main__":
