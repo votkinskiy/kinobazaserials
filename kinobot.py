@@ -1,9 +1,12 @@
 import os
 import asyncio
+import json
 from collections import defaultdict
+from pathlib import Path
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -17,6 +20,8 @@ MAIN_CHANNEL_ID = None               # Например: -1009876543210
 MAIN_CHANNEL_URL = "https://t.me/ваш_канал_витрина"
 
 DELETE_AFTER_SECONDS = 86400          # Удалить видео через 30 минут (для теста поставьте 20)
+
+DB_PATH = Path(__file__).resolve().parent / "series.json"
 router = Router()
 # =============================================
 
@@ -27,6 +32,43 @@ dp = Dispatcher()
 service_messages: dict[int, list[int]] = defaultdict(list)
 
 
+def load_series_db() -> dict[str, list[int]]:
+    if not DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(DB_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_series_db(data: dict[str, list[int]]) -> None:
+    DB_PATH.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def parse_episode_tokens(raw_text: str) -> list[int]:
+    """Разбирает ID серий из строки вида '10-14 18-19 25' или '10-14_18-19'."""
+    tokens = raw_text.replace("_", " ").replace(",", " ").split()
+    ids: list[int] = []
+    for token in tokens:
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) == 2 and bounds[0].isdigit() and bounds[1].isdigit():
+                start, end = int(bounds[0]), int(bounds[1])
+                if start <= end and (end - start) <= 200:
+                    ids.extend(range(start, end + 1))
+                    continue
+            return []
+        elif token.isdigit():
+            ids.append(int(token))
+        else:
+            return []
+    return ids
+
+
 async def safe_delete(bot: Bot, chat_id: int, message_id: int) -> None:
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
@@ -35,7 +77,6 @@ async def safe_delete(bot: Bot, chat_id: int, message_id: int) -> None:
 
 
 async def clear_old_messages(bot: Bot, chat_id: int) -> None:
-    """Удаляет все предыдущие текстовые сообщения, меню и команды, не трогая видео."""
     msg_ids = service_messages.pop(chat_id, [])
     for msg_id in msg_ids:
         await safe_delete(bot, chat_id, msg_id)
@@ -57,14 +98,15 @@ async def delete_video_later(
 
 
 def parse_start_arg(arg: str) -> tuple[str, list[int]]:
-    """
-    Поддерживает форматы:
-    - m_15, film_15, 15 -> ("movie", [15])
-    - s_20_25, s_20-25, 20_25, 20-25 -> ("series", [20, 21, 22, 23, 24, 25])
-    """
+    """Поддержка постоянных кодов из series.json и всех старых форматов ссылок."""
     clean = arg.strip().lower()
 
-    # Одиночный фильм: m_15 или film_15
+    # 1. Сначала ищем постоянный код сериала в series.json
+    series_db = load_series_db()
+    if clean in series_db and series_db[clean]:
+        return "series", series_db[clean]
+
+    # 2. Одиночный фильм: m_15 или film_15
     for prefix in ("m_", "film_"):
         if clean.startswith(prefix):
             val = clean[len(prefix):]
@@ -72,36 +114,124 @@ def parse_start_arg(arg: str) -> tuple[str, list[int]]:
                 return "movie", [int(val)]
             return "invalid", []
 
-    # Сериал: s_20_25 или s_20-25
+    # 3. Сериал по диапазонам: s_20_25 или s_10-14_18-19
     if clean.startswith("s_"):
-        raw_range = clean[2:].replace("-", "_")
-        parts = raw_range.split("_")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        body = clean[2:]
+        parts = [p for p in body.split("_") if p]
+        if "-" not in body and len(parts) == 2 and all(p.isdigit() for p in parts):
             start, end = int(parts[0]), int(parts[1])
             if start <= end and (end - start) <= 100:
                 return "series", list(range(start, end + 1))
+            return "invalid", []
+
+        ids = parse_episode_tokens(body)
+        if ids and len(ids) <= 200:
+            return "series", ids
         return "invalid", []
 
-    # Просто число: 15
+    # 4. Просто число: 15
     if clean.isdigit():
         return "movie", [int(clean)]
 
-    # Диапазон без префикса: 20_25 или 20-25
-    raw_range = clean.replace("-", "_")
-    parts = raw_range.split("_")
-    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-        start, end = int(parts[0]), int(parts[1])
-        if start <= end and (end - start) <= 100:
-            return "series", list(range(start, end + 1))
-
     return "invalid", []
 
+
+# ===================== АДМИН-КОМАНДЫ =====================
+
+@router.message(Command("add"))
+async def admin_add_series(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Создаёт сериал или дописывает новые серии: /add код 10-14 18-19"""
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+
+    if not command.args:
+        await message.answer(
+            "Формат: /add код_сериала ID_серий\n"
+            "Пример 1: /add serial1 10-14\n"
+            "Пример 2 (дописать серии): /add serial1 18-19 25"
+        )
+        return
+
+    parts = command.args.strip().split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Укажите код сериала и ID серий. Пример: /add serial1 10-14")
+        return
+
+    code = parts[0].lower()
+    if not all(ch.isalnum() or ch in "_-" for ch in code):
+        await message.answer("Код сериала может содержать только латинские буквы, цифры, _ и -.")
+        return
+
+    new_ids = parse_episode_tokens(parts[1])
+    if not new_ids:
+        await message.answer("Не удалось распознать ID серий. Пример: 10-14 или 18 19 20")
+        return
+
+    db = load_series_db()
+    existing = db.get(code, [])
+    added = 0
+    for msg_id in new_ids:
+        if msg_id not in existing:
+            existing.append(msg_id)
+            added += 1
+
+    db[code] = existing
+    save_series_db(db)
+
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start={code}"
+    await message.answer(
+        f"Готово! Сериал: {code}\n"
+        f"Добавлено серий: {added} (всего в базе: {len(existing)})\n"
+        f"Постоянная ссылка для канала:\n{link}"
+    )
+
+
+@router.message(Command("list"))
+async def admin_list_series(message: Message, bot: Bot) -> None:
+    """Показывает все сохранённые сериалы и их ссылки."""
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+
+    db = load_series_db()
+    if not db:
+        await message.answer("База сериалов пока пуста. Добавьте первый через /add код 10-14")
+        return
+
+    me = await bot.get_me()
+    lines = ["Сохранённые сериалы:"]
+    for code, ids in db.items():
+        lines.append(f"• {code} ({len(ids)} сер.) — https://t.me/{me.username}?start={code}")
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("del"))
+async def admin_del_series(message: Message, command: CommandObject) -> None:
+    """Удаляет сериал из базы: /del код_сериала"""
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+
+    if not command.args:
+        await message.answer("Формат: /del код_сериала")
+        return
+
+    code = command.args.strip().lower()
+    db = load_series_db()
+    if code not in db:
+        await message.answer(f"Сериал «{code}» не найден в базе.")
+        return
+
+    del db[code]
+    save_series_db(db)
+    await message.answer(f"Сериал «{code}» удалён из базы.")
+
+
+# ===================== ПОЛЬЗОВАТЕЛЬСКИЕ ХЕНДЛЕРЫ =====================
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject, bot: Bot) -> None:
     chat_id = message.chat.id
 
-    # Удаляем старые тексты, старое меню серий и прошлую команду /start
     await clear_old_messages(bot, chat_id)
     service_messages[chat_id].append(message.message_id)
 
@@ -145,7 +275,6 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot) -> None:
             )
         return
 
-    # Для сериала строим меню с кнопками серий
     builder = InlineKeyboardBuilder()
     for index, msg_id in enumerate(ids, start=1):
         builder.button(text=f"Серия {index}", callback_data=f"ep_{msg_id}")
@@ -174,7 +303,6 @@ async def handle_episode(callback: CallbackQuery, bot: Bot) -> None:
     minutes = max(1, DELETE_AFTER_SECONDS // 60)
 
     try:
-        # Видео отправляется и удаляется только по своему таймеру; меню остаётся, чтобы можно было выбрать следующую серию
         sent_video = await bot.copy_message(
             chat_id=chat_id,
             from_chat_id=STORAGE_CHANNEL_ID,
@@ -202,7 +330,6 @@ async def handle_other_messages(message: Message, bot: Bot) -> None:
 
 
 async def main() -> None:
-    # Создаём Bot и Dispatcher внутри main(), чтобы избежать ошибки event loop при SIGTERM
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
