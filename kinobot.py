@@ -13,6 +13,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 STORAGE_CHANNEL_ID = -1005965413851  # ID закрытого канала-базы с видео
+ADMIN_IDS = {977311156}              # Ваш Telegram ID (можно несколько через запятую)
 
 # Если нужна проверка подписки на витрину — заполните обе строки ниже.
 # Если проверка НЕ нужна — оставьте MAIN_CHANNEL_ID = None
