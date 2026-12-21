@@ -1,0 +1,1496 @@
+import copy
+import html
+import json
+import logging
+import random
+import re
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "series.json"
+SQLITE_PATH = DATA_DIR / "bot_state.db"
+
+DEFAULT_VOICE = "Основная"
+CODE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+EPISODES_PER_PAGE = 15
+CATALOG_PER_PAGE = 8
+ADMIN_TODAY_PER_PAGE = 12
+
+db: sqlite3.Connection | None = None
+CATALOG_CACHE: dict[str, dict] = {}
+
+
+# ===================== SQLITE =====================
+
+def init_sqlite() -> sqlite3.Connection:
+    global db
+    conn = sqlite3.connect(SQLITE_PATH)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            first_seen REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            is_blocked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS watched (
+            user_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            msg_id INTEGER NOT NULL,
+            watched_at REAL NOT NULL,
+            PRIMARY KEY (user_id, code, msg_id)
+        );
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            user_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (user_id, code)
+        );
+        CREATE TABLE IF NOT EXISTS favorites (
+            user_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (user_id, code)
+        );
+        CREATE TABLE IF NOT EXISTS ratings (
+            user_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            vote INTEGER NOT NULL,
+            PRIMARY KEY (user_id, code)
+        );
+        CREATE TABLE IF NOT EXISTS views (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            code TEXT NOT NULL,
+            msg_id INTEGER NOT NULL,
+            viewed_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_views_ts ON views (viewed_at);
+        CREATE INDEX IF NOT EXISTS idx_views_code ON views (code);
+        CREATE INDEX IF NOT EXISTS idx_views_user ON views (user_id, viewed_at);
+        CREATE TABLE IF NOT EXISTS delete_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            delete_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_del_at ON delete_queue (delete_at);
+        CREATE TABLE IF NOT EXISTS service_messages (
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            PRIMARY KEY (chat_id, message_id)
+        );
+        CREATE TABLE IF NOT EXISTS pending_starts (
+            user_id INTEGER PRIMARY KEY,
+            arg TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    db = conn
+    return conn
+
+
+def close_sqlite() -> None:
+    global db
+    if db is not None:
+        db.close()
+        db = None
+
+
+def get_db() -> sqlite3.Connection:
+    if db is None:
+        return init_sqlite()
+    return db
+
+
+def upsert_user(user) -> None:
+    if not user:
+        return
+    conn = get_db()
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO users (user_id, username, first_name, first_seen, last_seen, is_blocked)
+        VALUES (?, ?, ?, ?, ?, 0)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            first_name = excluded.first_name,
+            last_seen = excluded.last_seen,
+            is_blocked = 0
+        """,
+        (user.id, user.username, user.first_name, now, now),
+    )
+    conn.commit()
+
+
+def mark_user_blocked(user_id: int) -> None:
+    conn = get_db()
+    conn.execute("UPDATE users SET is_blocked = 1 WHERE user_id = ?", (user_id,))
+    conn.commit()
+
+
+def get_active_user_ids() -> list[int]:
+    rows = get_db().execute("SELECT user_id FROM users WHERE is_blocked = 0").fetchall()
+    return [r[0] for r in rows]
+
+
+def get_users_stats() -> tuple[int, int]:
+    """Возвращает: (всего пользователей, активных за последние 24 часа)."""
+    conn = get_db()
+    total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    active_24h = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE last_seen >= ?", (time.time() - 86400,)
+    ).fetchone()[0]
+    return total, active_24h
+
+
+def mark_watched(user_id: int, code: str, msg_id: int) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO watched (user_id, code, msg_id, watched_at) VALUES (?, ?, ?, ?)",
+        (user_id, code, msg_id, time.time()),
+    )
+    conn.commit()
+
+
+def get_watched_ids(user_id: int, code: str) -> set[int]:
+    rows = get_db().execute(
+        "SELECT msg_id FROM watched WHERE user_id = ? AND code = ?",
+        (user_id, code),
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def log_view(user_id: int, code: str, msg_id: int) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO views (user_id, code, msg_id, viewed_at) VALUES (?, ?, ?, ?)",
+        (user_id, code, msg_id, time.time()),
+    )
+    conn.commit()
+
+
+def get_user_history_codes(user_id: int, limit: int = 10) -> list[str]:
+    rows = get_db().execute(
+        """
+        SELECT code, MAX(viewed_at) AS last_v
+        FROM views
+        WHERE user_id = ?
+        GROUP BY code
+        ORDER BY last_v DESC
+        LIMIT ?
+        """,
+        (user_id, limit * 2),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def get_popular_codes(limit: int = 10) -> list[tuple[str, int]]:
+    rows = get_db().execute(
+        "SELECT code, COUNT(*) AS cnt FROM views GROUP BY code ORDER BY cnt DESC LIMIT ?",
+        (limit * 2,),
+    ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+def is_user_subscribed_series(user_id: int, code: str) -> bool:
+    row = get_db().execute(
+        "SELECT 1 FROM subscriptions WHERE user_id = ? AND code = ?",
+        (user_id, code),
+    ).fetchone()
+    return row is not None
+
+
+def get_user_subscribed_codes(user_id: int) -> list[str]:
+    rows = get_db().execute(
+        "SELECT code FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC",
+        (user_id,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def toggle_series_subscription(user_id: int, code: str) -> bool:
+    conn = get_db()
+    if is_user_subscribed_series(user_id, code):
+        conn.execute(
+            "DELETE FROM subscriptions WHERE user_id = ? AND code = ?",
+            (user_id, code),
+        )
+        conn.commit()
+        return False
+    conn.execute(
+        "INSERT INTO subscriptions (user_id, code, created_at) VALUES (?, ?, ?)",
+        (user_id, code, time.time()),
+    )
+    conn.commit()
+    return True
+
+
+def get_series_subscribers(code: str) -> list[int]:
+    rows = get_db().execute(
+        """
+        SELECT s.user_id
+        FROM subscriptions s
+        LEFT JOIN users u ON u.user_id = s.user_id
+        WHERE s.code = ? AND COALESCE(u.is_blocked, 0) = 0
+        """,
+        (code,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def remove_series_subscriptions(code: str) -> None:
+    conn = get_db()
+    conn.execute("DELETE FROM subscriptions WHERE code = ?", (code,))
+    conn.execute("DELETE FROM favorites WHERE code = ?", (code,))
+    conn.execute("DELETE FROM ratings WHERE code = ?", (code,))
+    conn.commit()
+
+
+# --- Избранное ---
+
+def is_favorite(user_id: int, code: str) -> bool:
+    row = get_db().execute(
+        "SELECT 1 FROM favorites WHERE user_id = ? AND code = ?",
+        (user_id, code),
+    ).fetchone()
+    return row is not None
+
+
+def toggle_favorite(user_id: int, code: str) -> bool:
+    conn = get_db()
+    if is_favorite(user_id, code):
+        conn.execute(
+            "DELETE FROM favorites WHERE user_id = ? AND code = ?",
+            (user_id, code),
+        )
+        conn.commit()
+        return False
+    conn.execute(
+        "INSERT INTO favorites (user_id, code, created_at) VALUES (?, ?, ?)",
+        (user_id, code, time.time()),
+    )
+    conn.commit()
+    return True
+
+
+def get_user_favorites(user_id: int) -> list[str]:
+    rows = get_db().execute(
+        "SELECT code FROM favorites WHERE user_id = ? ORDER BY created_at DESC",
+        (user_id,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+# --- Оценки ---
+
+def toggle_vote(user_id: int, code: str, vote: int) -> int:
+    conn = get_db()
+    row = conn.execute(
+        "SELECT vote FROM ratings WHERE user_id = ? AND code = ?",
+        (user_id, code),
+    ).fetchone()
+    if row and row[0] == vote:
+        conn.execute("DELETE FROM ratings WHERE user_id = ? AND code = ?", (user_id, code))
+        conn.commit()
+        return 0
+    conn.execute(
+        "INSERT OR REPLACE INTO ratings (user_id, code, vote) VALUES (?, ?, ?)",
+        (user_id, code, vote),
+    )
+    conn.commit()
+    return vote
+
+
+def get_rating_info(user_id: int, code: str) -> tuple[int, int, int]:
+    conn = get_db()
+    likes = conn.execute(
+        "SELECT COUNT(*) FROM ratings WHERE code = ? AND vote = 1", (code,)
+    ).fetchone()[0]
+    dislikes = conn.execute(
+        "SELECT COUNT(*) FROM ratings WHERE code = ? AND vote = -1", (code,)
+    ).fetchone()[0]
+    row = conn.execute(
+        "SELECT vote FROM ratings WHERE user_id = ? AND code = ?", (user_id, code)
+    ).fetchone()
+    return likes, dislikes, (row[0] if row else 0)
+
+
+def get_rating_counts(code: str) -> tuple[int, int]:
+    conn = get_db()
+    likes = conn.execute(
+        "SELECT COUNT(*) FROM ratings WHERE code = ? AND vote = 1", (code,)
+    ).fetchone()[0]
+    dislikes = conn.execute(
+        "SELECT COUNT(*) FROM ratings WHERE code = ? AND vote = -1", (code,)
+    ).fetchone()[0]
+    return likes, dislikes
+
+
+def get_top_rated_codes(limit: int = 10) -> list[tuple[str, int, int]]:
+    rows = get_db().execute(
+        """
+        SELECT
+            code,
+            SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END) AS likes,
+            SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END) AS dislikes
+        FROM ratings
+        GROUP BY code
+        HAVING likes > 0
+        ORDER BY (likes - dislikes) DESC, likes DESC
+        LIMIT ?
+        """,
+        (limit * 2,),
+    ).fetchall()
+    return [(r[0], r[1], r[2]) for r in rows]
+
+
+# --- Профиль, звания и топ зрителей ---
+
+def get_user_rank(total_views: int) -> tuple[str, str]:
+    if total_views >= 50:
+        return "👑 Легенда дивана", "Максимальное звание достигнуто!"
+    if total_views >= 20:
+        return "🧐 Кинокритик", f"До «👑 Легенда дивана»: ещё {50 - total_views} просм."
+    if total_views >= 5:
+        return "📺 Сериаломан", f"До «🧐 Кинокритик»: ещё {20 - total_views} просм."
+    return "🍿 Зритель", f"До «📺 Сериаломан»: ещё {5 - total_views} просм."
+
+
+def get_user_profile_stats(user_id: int) -> dict:
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT code, COUNT(*) FROM views WHERE user_id = ? GROUP BY code",
+        (user_id,),
+    ).fetchall()
+    catalog = load_catalog()
+    movies = series = shows = other = 0
+    for code, cnt in rows:
+        item = catalog.get(code)
+        if item:
+            t = item["type"]
+            if t == "movie":
+                movies += cnt
+            elif t == "show":
+                shows += cnt
+            else:
+                series += cnt
+        elif code.startswith("m_"):
+            movies += cnt
+        elif code.startswith("ep_"):
+            series += cnt
+        else:
+            other += cnt
+
+    total = movies + series + shows + other
+    cat_counts = [
+        ("🎬 Фильмы", movies),
+        ("📺 Сериалы", series),
+        ("🎭 Шоу", shows),
+    ]
+    cat_counts.sort(key=lambda x: x[1], reverse=True)
+    fav_section = cat_counts[0][0] if cat_counts[0][1] > 0 else "Пока не определён"
+    rank_name, rank_next = get_user_rank(total)
+
+    fav_cnt = sum(1 for c in get_user_favorites(user_id) if c in catalog)
+    subs_cnt = sum(1 for c in get_user_subscribed_codes(user_id) if c in catalog)
+
+    return {
+        "total": total,
+        "movies": movies,
+        "series": series,
+        "shows": shows,
+        "fav_section": fav_section,
+        "rank_name": rank_name,
+        "rank_next": rank_next,
+        "fav_cnt": fav_cnt,
+        "subs_cnt": subs_cnt,
+    }
+
+
+def get_top_viewers(limit: int = 15) -> list[tuple[int, str, str | None, int]]:
+    rows = get_db().execute(
+        """
+        SELECT v.user_id, COALESCE(u.first_name, 'Зритель'), u.username, COUNT(*) AS cnt
+        FROM views v
+        LEFT JOIN users u ON u.user_id = v.user_id
+        GROUP BY v.user_id
+        ORDER BY cnt DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+def get_user_leaderboard_position(user_id: int) -> tuple[int | None, int]:
+    conn = get_db()
+    row = conn.execute("SELECT COUNT(*) FROM views WHERE user_id = ?", (user_id,)).fetchone()
+    my_cnt = row[0] if row else 0
+    if my_cnt == 0:
+        return None, 0
+    higher = conn.execute(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT user_id, COUNT(*) AS cnt FROM views GROUP BY user_id HAVING cnt > ?
+        )
+        """,
+        (my_cnt,),
+    ).fetchone()[0]
+    return higher + 1, my_cnt
+
+
+# --- Админ-аналитика за сегодня ---
+
+def get_today_start_ts() -> float:
+    return datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def get_today_views_rows() -> list[tuple[int, str, str | None, str, int, float]]:
+    start_ts = get_today_start_ts()
+    rows = get_db().execute(
+        """
+        SELECT v.user_id, COALESCE(u.first_name, 'Зритель'), u.username, v.code, v.msg_id, v.viewed_at
+        FROM views v
+        LEFT JOIN users u ON u.user_id = v.user_id
+        WHERE v.viewed_at >= ?
+        ORDER BY v.viewed_at DESC
+        """,
+        (start_ts,),
+    ).fetchall()
+    return [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in rows]
+
+
+def save_pending_start(user_id: int, arg: str) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO pending_starts (user_id, arg) VALUES (?, ?)",
+        (user_id, arg),
+    )
+    conn.commit()
+
+
+def pop_pending_start(user_id: int) -> str | None:
+    conn = get_db()
+    row = conn.execute(
+        "SELECT arg FROM pending_starts WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    if row:
+        conn.execute("DELETE FROM pending_starts WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return row[0]
+    return None
+
+
+def track_service_message(chat_id: int, message_id: int) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT OR IGNORE INTO service_messages (chat_id, message_id) VALUES (?, ?)",
+        (chat_id, message_id),
+    )
+    conn.commit()
+
+
+def pop_service_messages(chat_id: int) -> list[int]:
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT message_id FROM service_messages WHERE chat_id = ?", (chat_id,)
+    ).fetchall()
+    if rows:
+        conn.execute("DELETE FROM service_messages WHERE chat_id = ?", (chat_id,))
+        conn.commit()
+    return [r[0] for r in rows]
+
+
+def schedule_video_delete(chat_id: int, message_id: int, delay: int) -> None:
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO delete_queue (chat_id, message_id, delete_at) VALUES (?, ?, ?)",
+        (chat_id, message_id, time.time() + delay),
+    )
+    conn.commit()
+
+
+# ===================== КАТАЛОГ (data/series.json) =====================
+
+def is_episodic(item: dict | None) -> bool:
+    return bool(item and item.get("type") in ("series", "show"))
+
+
+def item_icon(item: dict) -> str:
+    t = item.get("type")
+    if t == "movie":
+        return "🎬"
+    if t == "show":
+        return "🎭"
+    return "📺"
+
+
+def ep_word(item: dict, form: str = "cap") -> str:
+    """Формы слова серия/выпуск: cap, short, gen_pl, next, prompt."""
+    is_show = item.get("type") == "show"
+    mapping = {
+        "cap": "Выпуск" if is_show else "Серия",
+        "short": "вып." if is_show else "сер.",
+        "gen_pl": "выпусков" if is_show else "серий",
+        "next": "Следующий выпуск" if is_show else "Следующая серия",
+        "prompt": "выпуск" if is_show else "серию",
+    }
+    return mapping.get(form, "Выпуск" if is_show else "Серия")
+
+
+def normalize_item(code: str, raw: object) -> dict | None:
+    if isinstance(raw, list):
+        ids = [
+            int(x) for x in raw
+            if isinstance(x, int) or (isinstance(x, str) and x.isdigit())
+        ]
+        return {
+            "type": "series",
+            "title": code,
+            "year": None,
+            "voices": {DEFAULT_VOICE: {"1": ids}} if ids else {},
+            "poster": None,
+        }
+
+    if isinstance(raw, dict):
+        item_type = str(raw.get("type", "series")).lower()
+        if item_type not in ("movie", "series", "show"):
+            item_type = "series"
+        title = str(raw.get("title") or code)
+        poster = raw.get("poster") or None
+        year_raw = raw.get("year")
+        try:
+            year = int(year_raw) if year_raw is not None else None
+        except (TypeError, ValueError):
+            year = None
+
+        if item_type == "movie":
+            mid = raw.get("msg_id")
+            if isinstance(mid, int) or (isinstance(mid, str) and mid.isdigit()):
+                return {
+                    "type": "movie",
+                    "title": title,
+                    "year": year,
+                    "msg_id": int(mid),
+                    "poster": poster,
+                }
+            return None
+
+        voices_raw = raw.get("voices")
+        voices: dict[str, dict[str, list[int]]] = {}
+        if isinstance(voices_raw, dict):
+            for vname, seasons_raw in voices_raw.items():
+                if not isinstance(seasons_raw, dict):
+                    continue
+                seasons_clean: dict[str, list[int]] = {}
+                for snum, eplist in seasons_raw.items():
+                    if isinstance(eplist, list):
+                        clean_ids = [
+                            int(x) for x in eplist
+                            if isinstance(x, int) or (isinstance(x, str) and x.isdigit())
+                        ]
+                        if clean_ids:
+                            seasons_clean[str(snum)] = clean_ids
+                if seasons_clean:
+                    voices[str(vname)] = seasons_clean
+        return {
+            "type": item_type,
+            "title": title,
+            "year": year,
+            "voices": voices,
+            "poster": poster,
+        }
+
+    return None
+
+
+def load_catalog() -> dict[str, dict]:
+    if DB_PATH.exists():
+        try:
+            raw = json.loads(DB_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                normalized: dict[str, dict] = {}
+                for code, val in raw.items():
+                    item = normalize_item(str(code).lower(), val)
+                    if item is not None:
+                        normalized[str(code).lower()] = item
+                CATALOG_CACHE.clear()
+                CATALOG_CACHE.update(copy.deepcopy(normalized))
+                return normalized
+        except (json.JSONDecodeError, OSError) as exc:
+            logging.error("Ошибка чтения %s: %s", DB_PATH, exc)
+    return copy.deepcopy(CATALOG_CACHE)
+
+
+def save_catalog(data: dict[str, dict]) -> None:
+    CATALOG_CACHE.clear()
+    CATALOG_CACHE.update(copy.deepcopy(data))
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path = DB_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    tmp_path.replace(DB_PATH)
+    logging.info("Каталог сохранён в %s (записей: %d)", DB_PATH, len(data))
+
+
+def sorted_season_keys(seasons: dict[str, list[int]]) -> list[str]:
+    return sorted(seasons.keys(), key=lambda s: (int(s) if s.isdigit() else 999999, s))
+
+
+def default_voice_for(item: dict | None) -> str:
+    if not is_episodic(item):
+        return DEFAULT_VOICE
+    voices = list(item.get("voices", {}).keys())
+    if not voices:
+        return DEFAULT_VOICE
+    if len(voices) == 1:
+        return voices[0]
+    if DEFAULT_VOICE in voices:
+        return DEFAULT_VOICE
+    return voices[0]
+
+
+def format_title(code: str, item: dict) -> str:
+    title = item.get("title") or code
+    year = item.get("year")
+    return f"{title} ({year})" if year else title
+
+
+def count_series_episodes(item: dict) -> int:
+    total = 0
+    for seasons in item.get("voices", {}).values():
+        for eplist in seasons.values():
+            total += len(eplist)
+    return total
+
+
+def search_catalog_items(query: str, limit: int = 10) -> list[tuple[str, dict]]:
+    catalog_data = load_catalog()
+    q_low = query.strip().lower()
+    if not q_low:
+        return list(reversed(list(catalog_data.items())))[:limit]
+
+    matches: list[tuple[int, str, dict]] = []
+    for code, item in catalog_data.items():
+        title_low = str(item.get("title") or "").lower()
+        year_str = str(item.get("year") or "")
+        if title_low == q_low or code == q_low:
+            score = 0
+        elif title_low.startswith(q_low) or code.startswith(q_low):
+            score = 1
+        elif q_low in title_low or q_low in code or (year_str and q_low == year_str):
+            score = 2
+        else:
+            continue
+        matches.append((score, code, item))
+
+    matches.sort(key=lambda x: (x[0], str(x[2].get("title") or x[1]).lower()))
+    return [(c, item) for _, c, item in matches[:limit]]
+
+
+def add_episodes_to_catalog(
+    code: str,
+    voice: str,
+    season: str,
+    new_ids: list[int],
+    title: str | None = None,
+    year: int | None = None,
+    poster: str | None = None,
+    item_type: str = "series",
+    strict_type: bool = True,
+) -> tuple[bool, int, int, str]:
+    catalog = load_catalog()
+    item = catalog.get(code)
+    if item and item["type"] == "movie":
+        return False, 0, 0, "Этот код уже занят фильмом."
+
+    if item and strict_type and item["type"] != item_type:
+        if item["type"] == "show":
+            return False, 0, 0, "Этот код уже занят шоу. Используйте команду /addsh."
+        return False, 0, 0, "Этот код уже занят сериалом. Используйте команду /add."
+
+    if not item:
+        item = {
+            "type": item_type,
+            "title": title or code,
+            "year": year,
+            "voices": {},
+            "poster": poster,
+        }
+    else:
+        if title:
+            item["title"] = title
+        if year is not None:
+            item["year"] = year
+        if poster:
+            item["poster"] = poster
+
+    voices = item.setdefault("voices", {})
+    seasons = voices.setdefault(voice, {})
+    existing = seasons.setdefault(season, [])
+
+    added = 0
+    for mid in new_ids:
+        if mid not in existing:
+            existing.append(mid)
+            added += 1
+
+    catalog[code] = item
+    save_catalog(catalog)
+    return True, added, len(existing), voice
+
+
+# ===================== ПАРСЕРЫ =====================
+
+def parse_episode_tokens(raw_text: str) -> list[int]:
+    tokens = raw_text.replace("_", " ").replace(",", " ").split()
+    ids: list[int] = []
+    for token in tokens:
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) == 2 and bounds[0].isdigit() and bounds[1].isdigit():
+                start, end = int(bounds[0]), int(bounds[1])
+                if start <= end and (end - start) <= 500:
+                    ids.extend(range(start, end + 1))
+                    continue
+            return []
+        elif token.isdigit():
+            ids.append(int(token))
+        else:
+            return []
+    return ids
+
+
+def parse_start_arg(arg: str) -> tuple[str, list]:
+    clean = arg.strip().lower()
+    catalog = load_catalog()
+    if clean in catalog:
+        if catalog[clean]["type"] == "movie":
+            return "catalog_movie", [clean]
+        return "catalog_series", [clean]
+
+    for prefix in ("m_", "film_"):
+        if clean.startswith(prefix):
+            val = clean[len(prefix):]
+            if val.isdigit():
+                return "movie", [int(val)]
+            return "invalid", []
+
+    if clean.startswith("s_"):
+        body = clean[2:]
+        parts = [p for p in body.split("_") if p]
+        if "-" not in body and len(parts) == 2 and all(p.isdigit() for p in parts):
+            start, end = int(parts[0]), int(parts[1])
+            if start <= end and (end - start) <= 200:
+                return "series", list(range(start, end + 1))
+            return "invalid", []
+        ids = parse_episode_tokens(body)
+        if ids and len(ids) <= 300:
+            return "series", ids
+        return "invalid", []
+
+    if clean.isdigit():
+        return "movie", [int(clean)]
+
+    return "invalid", []
+
+
+# ===================== МЕНЮ И КЛАВИАТУРЫ =====================
+
+def build_share_url(bot_username: str, code: str, title: str) -> str:
+    deep_link = f"https://t.me/{bot_username}?start={code}"
+    share_text = f"Смотрю «{title}» в KINOBAZA 🍿"
+    return f"https://t.me/share/url?url={quote(deep_link)}&text={quote(share_text)}"
+
+
+def build_main_menu_view(user_id: int, channel_url: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    series_cnt = sum(1 for v in catalog.values() if v["type"] == "series")
+    movies_cnt = sum(1 for v in catalog.values() if v["type"] == "movie")
+    shows_cnt = sum(1 for v in catalog.values() if v["type"] == "show")
+    subs_cnt = sum(1 for c in get_user_subscribed_codes(user_id) if c in catalog)
+    fav_cnt = sum(1 for c in get_user_favorites(user_id) if c in catalog)
+    total_users, active_24h = get_users_stats()
+
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔎 Поиск по названию", callback_data="m:search"))
+    builder.row(
+        InlineKeyboardButton(text=f"📺 Сериалы ({series_cnt})", callback_data="m:cat:series:0"),
+        InlineKeyboardButton(text=f"🎬 Фильмы ({movies_cnt})", callback_data="m:cat:movie:0"),
+    )
+    builder.row(
+        InlineKeyboardButton(text=f"🎭 Шоу ({shows_cnt})", callback_data="m:cat:show:0"),
+        InlineKeyboardButton(text="🆕 Новинки", callback_data="m:cat:new:0"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="🔥 Популярное", callback_data="m:top"),
+        InlineKeyboardButton(text="🏆 Выбор зрителей", callback_data="m:choice"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="🕒 Продолжить", callback_data="m:hist"),
+        InlineKeyboardButton(text=f"❤️ Избранное ({fav_cnt})", callback_data="m:fav"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="👤 Мой профиль", callback_data="m:prof"),
+        InlineKeyboardButton(text=f"🔔 Подписки ({subs_cnt})", callback_data="m:subs"),
+    )
+    builder.row(InlineKeyboardButton(text="🎲 Что посмотреть?", callback_data="m:rnd:"))
+    builder.row(
+        InlineKeyboardButton(text="📩 Заказать", callback_data="m:req"),
+        InlineKeyboardButton(text="☕ Поддержать", callback_data="m:donate"),
+    )
+    if channel_url:
+        builder.row(InlineKeyboardButton(text="📢 Наш канал-витрина", url=channel_url))
+
+    text = (
+        "🍿 <b>Главное меню кинотеатра</b>\n\n"
+        f"👥 Пользователей бота: <b>{total_users}</b> (за сутки: <b>{active_24h}</b>)\n"
+        f"📂 В базе: <b>{series_cnt}</b> сериалов, <b>{movies_cnt}</b> фильмов и <b>{shows_cnt}</b> шоу\n\n"
+        "Выберите раздел ниже или просто напишите название прямо в этот чат 🔎"
+    )
+    return text, builder.as_markup()
+
+
+def build_profile_view(user_id: int, full_name: str) -> tuple[str, InlineKeyboardMarkup]:
+    st = get_user_profile_stats(user_id)
+    pos, _ = get_user_leaderboard_position(user_id)
+    pos_line = f"🏅 Место в рейтинге: <b>#{pos}</b>\n" if pos else ""
+
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🏅 Топ зрителей", callback_data="m:leaders"))
+    builder.row(
+        InlineKeyboardButton(text=f"❤️ Избранное ({st['fav_cnt']})", callback_data="m:fav"),
+        InlineKeyboardButton(text=f"🔔 Подписки ({st['subs_cnt']})", callback_data="m:subs"),
+    )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+
+    text = (
+        f"👤 <b>Профиль киномана: {html.escape(full_name or 'Зритель')}</b>\n\n"
+        f"🎖 Звание: <b>{st['rank_name']}</b>\n"
+        f"<i>{st['rank_next']}</i>\n\n"
+        f"📊 <b>Статистика просмотров:</b>\n"
+        f"• Всего просмотров: <b>{st['total']}</b>\n"
+        f"• 🎬 Фильмы: <b>{st['movies']}</b>\n"
+        f"• 📺 Сериалы (серий): <b>{st['series']}</b>\n"
+        f"• 🎭 Шоу (выпусков): <b>{st['shows']}</b>\n"
+        f"• Любимый раздел: <b>{st['fav_section']}</b>\n"
+        f"{pos_line}"
+    )
+    return text, builder.as_markup()
+
+
+def build_top_viewers_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    leaders = get_top_viewers(15)
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="👤 Мой профиль", callback_data="m:prof"))
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+
+    if not leaders:
+        return "🏅 <b>Топ зрителей</b>\n\nСтатистика просмотров пока набирается.", builder.as_markup()
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = ["🏅 <b>Топ зрителей KINOBAZA</b>\n"]
+    in_top = False
+    for idx, (uid, fname, _, cnt) in enumerate(leaders, start=1):
+        rank_name, _ = get_user_rank(cnt)
+        prefix = medals.get(idx, f"{idx}.")
+        me_mark = " <b>← вы</b>" if uid == user_id else ""
+        if uid == user_id:
+            in_top = True
+        lines.append(f"{prefix} <b>{html.escape(fname)}</b> · {rank_name} — <b>{cnt}</b>{me_mark}")
+
+    if not in_top:
+        pos, my_cnt = get_user_leaderboard_position(user_id)
+        if pos:
+            my_rank, _ = get_user_rank(my_cnt)
+            lines.append(f"\nВаше место: <b>#{pos}</b> ({my_rank} — {my_cnt} просм.)")
+
+    return "\n".join(lines), builder.as_markup()
+
+
+def build_favorites_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    codes = [c for c in get_user_favorites(user_id) if c in catalog]
+    builder = InlineKeyboardBuilder()
+    if not codes:
+        builder.row(InlineKeyboardButton(text="🆕 Открыть новинки", callback_data="m:cat:new:0"))
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return (
+            "❤️ <b>Избранное («Посмотрю позже»)</b>\n\n"
+            "Список пока пуст. Нажмите «❤️ В избранное» в карточке любого фильма, сериала или шоу.",
+            builder.as_markup(),
+        )
+
+    for code in codes[:15]:
+        item = catalog[code]
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{item_icon(item)} {format_title(code, item)}",
+                callback_data=f"open:{code}",
+            )
+        )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return f"❤️ <b>Избранное ({len(codes)})</b>\n\nВаши сохранённые фильмы, сериалы и шоу:", builder.as_markup()
+
+
+def build_choice_view() -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    rated = [(c, l, d) for c, l, d in get_top_rated_codes(10) if c in catalog][:10]
+    builder = InlineKeyboardBuilder()
+    if not rated:
+        builder.row(InlineKeyboardButton(text="🔥 Открыть популярное", callback_data="m:top"))
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return (
+            "🏆 <b>Выбор зрителей</b>\n\n"
+            "Оценок пока нет. Ставьте 👍 или 👎 в карточках фильмов и сериалов, чтобы формировать народный рейтинг!",
+            builder.as_markup(),
+        )
+
+    for idx, (code, likes, dislikes) in enumerate(rated, start=1):
+        item = catalog[code]
+        dis_part = f" / 👎 {dislikes}" if dislikes else ""
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{idx}. {item_icon(item)} {format_title(code, item)} (👍 {likes}{dis_part})",
+                callback_data=f"open:{code}",
+            )
+        )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return "🏆 <b>Выбор зрителей</b>\n\nЛучшее по оценкам пользователей бота:", builder.as_markup()
+
+
+def build_donate_view(
+    stars_amounts: list[int], donate_details: str = ""
+) -> tuple[str, InlineKeyboardMarkup]:
+    builder = InlineKeyboardBuilder()
+    for amt in stars_amounts:
+        builder.button(text=f"⭐ {amt} Stars", callback_data=f"don_star:{amt}")
+    if stars_amounts:
+        builder.adjust(2)
+    if donate_details.strip():
+        builder.row(InlineKeyboardButton(text="💸 Я перевёл по СБП", callback_data="don_sbp"))
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+
+    lines = [
+        "☕ <b>Добровольная поддержка проекта</b>\n",
+        "Бот полностью бесплатный, но если он вам нравится — вы можете поддержать его развитие и оплату сервера любой комфортной суммой.\n",
+    ]
+    if stars_amounts:
+        lines.append("Выберите количество <b>Telegram Stars</b> кнопкой ниже:")
+    if donate_details.strip():
+        safe_details = html.escape(donate_details.strip())
+        lines.append(
+            f"\n💳 <b>Перевод по СБП:</b>\n<code>{safe_details}</code>\n"
+            "<i>(Нажмите на реквизиты, чтобы скопировать. После перевода нажмите «💸 Я перевёл по СБП»)</i>"
+        )
+    lines.append("\n<i>Спасибо каждому, кто помогает проекту расти! ❤️</i>")
+    return "\n".join(lines), builder.as_markup()
+
+
+def build_sbp_confirm_view() -> tuple[str, InlineKeyboardMarkup]:
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="✅ Отправить уведомление админу", callback_data="don_sbp_send"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="m:donate"))
+    text = (
+        "💸 <b>Подтверждение перевода по СБП</b>\n\n"
+        "Напишите в следующем сообщении сумму или имя отправителя (например: <i>150 ₽, Алексей</i>), "
+        "либо просто нажмите кнопку ниже, чтобы отправить уведомление без комментария."
+    )
+    return text, builder.as_markup()
+
+
+def build_request_prompt_view() -> tuple[str, InlineKeyboardMarkup]:
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="❌ Отмена / Главное меню", callback_data="m:home"))
+    text = (
+        "📩 <b>Стол заказов</b>\n\n"
+        "Напишите в следующем сообщении название фильма, сериала или шоу, которое вы хотите увидеть в боте "
+        "(можно указать год выхода и желаемую озвучку).\n\n"
+        "<i>Заявка сразу улетит администратору. Как только добавим — бот пришлёт уведомление!</i>"
+    )
+    return text, builder.as_markup()
+
+
+def build_search_help_view() -> tuple[str, InlineKeyboardMarkup]:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="📺 Сериалы", callback_data="m:cat:series:0"),
+        InlineKeyboardButton(text="🎬 Фильмы", callback_data="m:cat:movie:0"),
+        InlineKeyboardButton(text="🎭 Шоу", callback_data="m:cat:show:0"),
+    )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    text = (
+        "🔎 <b>Поиск по базе</b>\n\n"
+        "Просто отправьте в чат название (или часть названия) нужного фильма, сериала, шоу или год выхода.\n\n"
+        "<i>Например: «Фоллаут», «Три острова» или «2026».</i>"
+    )
+    return text, builder.as_markup()
+
+
+def build_catalog_page_view(kind: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    if kind == "series":
+        items = [(c, v) for c, v in catalog.items() if v["type"] == "series"]
+        items.sort(key=lambda x: str(x[1].get("title") or x[0]).lower())
+        header = "📺 <b>Каталог сериалов</b>"
+        empty_msg = "Сериалов в каталоге пока нет."
+    elif kind == "movie":
+        items = [(c, v) for c, v in catalog.items() if v["type"] == "movie"]
+        items.sort(key=lambda x: str(x[1].get("title") or x[0]).lower())
+        header = "🎬 <b>Каталог фильмов</b>"
+        empty_msg = "Фильмов в каталоге пока нет."
+    elif kind == "show":
+        items = [(c, v) for c, v in catalog.items() if v["type"] == "show"]
+        items.sort(key=lambda x: str(x[1].get("title") or x[0]).lower())
+        header = "🎭 <b>Каталог шоу</b>"
+        empty_msg = "Шоу в каталоге пока нет."
+    else:
+        items = list(reversed(list(catalog.items())))
+        header = "🆕 <b>Новинки каталога</b>"
+        empty_msg = "Каталог пока пуст."
+
+    builder = InlineKeyboardBuilder()
+    if not items:
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return f"{header}\n\n{empty_msg}", builder.as_markup()
+
+    total_pages = max(1, (len(items) + CATALOG_PER_PAGE - 1) // CATALOG_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * CATALOG_PER_PAGE
+    chunk = items[start : start + CATALOG_PER_PAGE]
+
+    for code, item in chunk:
+        icon = item_icon(item)
+        extra = f" · {count_series_episodes(item)} {ep_word(item, 'short')}" if is_episodic(item) else ""
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{icon} {format_title(code, item)}{extra}",
+                callback_data=f"open:{code}",
+            )
+        )
+
+    if total_pages > 1:
+        prev_cb = f"m:cat:{kind}:{page - 1}" if page > 0 else "noop"
+        next_cb = f"m:cat:{kind}:{page + 1}" if page < total_pages - 1 else "noop"
+        builder.row(
+            InlineKeyboardButton(text="⬅️" if page > 0 else "·", callback_data=prev_cb),
+            InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"),
+            InlineKeyboardButton(text="➡️" if page < total_pages - 1 else "·", callback_data=next_cb),
+        )
+
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return f"{header} (всего: {len(items)})\n\nНажмите на нужный пункт:", builder.as_markup()
+
+
+def build_popular_view() -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    popular = [(c, cnt) for c, cnt in get_popular_codes(10) if c in catalog][:10]
+
+    builder = InlineKeyboardBuilder()
+    if not popular:
+        builder.row(InlineKeyboardButton(text="🆕 Открыть новинки", callback_data="m:cat:new:0"))
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return "🔥 <b>Популярное</b>\n\nСтатистика просмотров пока набирается.", builder.as_markup()
+
+    for idx, (code, cnt) in enumerate(popular, start=1):
+        item = catalog[code]
+        builder.row(
+            InlineKeyboardButton(
+                text=f"{idx}. {item_icon(item)} {format_title(code, item)} ({cnt})",
+                callback_data=f"open:{code}",
+            )
+        )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return "🔥 <b>Популярное у зрителей</b>\n\nВыберите, что посмотреть:", builder.as_markup()
+
+
+def build_history_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    codes = [c for c in get_user_history_codes(user_id, 10) if c in catalog][:8]
+
+    builder = InlineKeyboardBuilder()
+    if not codes:
+        builder.row(
+            InlineKeyboardButton(text="📺 Сериалы", callback_data="m:cat:series:0"),
+            InlineKeyboardButton(text="🎬 Фильмы", callback_data="m:cat:movie:0"),
+            InlineKeyboardButton(text="🎭 Шоу", callback_data="m:cat:show:0"),
+        )
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return "🕒 <b>Продолжить просмотр</b>\n\nВы ещё ничего не открывали из каталога.", builder.as_markup()
+
+    for code in codes:
+        item = catalog[code]
+        builder.row(
+            InlineKeyboardButton(text=f"{item_icon(item)} {format_title(code, item)}", callback_data=f"open:{code}")
+        )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return "🕒 <b>Недавно просмотренные</b>\n\nНажмите, чтобы продолжить:", builder.as_markup()
+
+
+def build_my_subs_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    codes = [c for c in get_user_subscribed_codes(user_id) if c in catalog]
+
+    builder = InlineKeyboardBuilder()
+    if not codes:
+        builder.row(
+            InlineKeyboardButton(text="📺 Сериалы", callback_data="m:cat:series:0"),
+            InlineKeyboardButton(text="🎭 Шоу", callback_data="m:cat:show:0"),
+        )
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return (
+            "🔔 <b>Мои подписки</b>\n\n"
+            "Вы пока не подписаны ни на один сериал или шоу.\n"
+            "Откройте любой тайтл и нажмите кнопку «🔔 Уведомить о новых сериях/выпусках».",
+            builder.as_markup(),
+        )
+
+    for code in codes[:15]:
+        item = catalog[code]
+        builder.row(
+            InlineKeyboardButton(text=f"{item_icon(item)} {format_title(code, item)}", callback_data=f"open:{code}")
+        )
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+    return (
+        f"🔔 <b>Мои подписки ({len(codes)})</b>\n\n"
+        "При выходе новых серий или выпусков бот сразу пришлёт вам уведомление:",
+        builder.as_markup(),
+    )
+
+
+def build_random_view(exclude_code: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    catalog = load_catalog()
+    codes = list(catalog.keys())
+    builder = InlineKeyboardBuilder()
+    if not codes:
+        builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+        return "🎲 Каталог пока пуст.", builder.as_markup()
+
+    pool = [c for c in codes if c != exclude_code] or codes
+    code = random.choice(pool)
+    item = catalog[code]
+
+    icon = item_icon(item)
+    kind_map = {"movie": "Фильм", "show": "Шоу", "series": "Сериал"}
+    kind_label = kind_map.get(item["type"], "Сериал")
+    extra = ""
+    if is_episodic(item):
+        label = "Выпусков" if item["type"] == "show" else "Серий"
+        extra = f"\n{label} в базе: {count_series_episodes(item)}"
+
+    likes, dislikes = get_rating_counts(code)
+    if likes or dislikes:
+        extra += f"\nОценки зрителей: 👍 {likes} · 👎 {dislikes}"
+
+    builder.row(InlineKeyboardButton(text="▶️ Смотреть", callback_data=f"open:{code}"))
+    if len(codes) > 1:
+        builder.row(InlineKeyboardButton(text="🎲 Другой вариант", callback_data=f"m:rnd:{code}"))
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+
+    text = (
+        f"🎲 <b>Случайный выбор</b>\n\n"
+        f"{icon} <b>{html.escape(format_title(code, item))}</b>\n"
+        f"Категория: {kind_label}{extra}"
+    )
+    return text, builder.as_markup()
+
+
+def sub_button_text(item: dict, sub_on: bool) -> str:
+    if item.get("type") == "show":
+        return "🔕 Отписаться от новых выпусков" if sub_on else "🔔 Уведомить о новых выпусках"
+    return "🔕 Отписаться от новых серий" if sub_on else "🔔 Уведомить о новых сериях"
+
+
+def add_item_action_buttons(
+    builder: InlineKeyboardBuilder,
+    user_id: int,
+    code: str,
+    item: dict,
+    bot_username: str | None = None,
+    include_sub: bool = True,
+) -> None:
+    likes, dislikes, my_vote = get_rating_info(user_id, code)
+    like_txt = f"👍 {likes}" + (" •" if my_vote == 1 else "")
+    dis_txt = f"👎 {dislikes}" + (" •" if my_vote == -1 else "")
+    builder.row(
+        InlineKeyboardButton(text=like_txt, callback_data=f"rate:{code}:1"),
+        InlineKeyboardButton(text=dis_txt, callback_data=f"rate:{code}:-1"),
+    )
+
+    fav_txt = "💔 Из избранного" if is_favorite(user_id, code) else "❤️ В избранное"
+    row_btns = [InlineKeyboardButton(text=fav_txt, callback_data=f"fav:{code}")]
+    if bot_username:
+        row_btns.append(
+            InlineKeyboardButton(
+                text="📤 Поделиться",
+                url=build_share_url(bot_username, code, format_title(code, item)),
+            )
+        )
+    builder.row(*row_btns)
+
+    if include_sub:
+        sub_on = is_user_subscribed_series(user_id, code)
+        builder.row(InlineKeyboardButton(text=sub_button_text(item, sub_on), callback_data=f"sub:{code}"))
+
+    builder.row(InlineKeyboardButton(text="🏠 Главное меню", callback_data="m:home"))
+
+
+def build_movie_card_markup(
+    user_id: int, code: str, item: dict, bot_username: str | None = None
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    add_item_action_buttons(builder, user_id, code, item, bot_username=bot_username, include_sub=False)
+    return builder.as_markup()
+
+
+def build_voices_view(
+    user_id: int, code: str, item: dict, bot_username: str | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    voices = list(item.get("voices", {}).keys())
+    title = html.escape(format_title(code, item))
+    short = ep_word(item, "short")
+    builder = InlineKeyboardBuilder()
+    for vi, vname in enumerate(voices):
+        ep_total = sum(len(eps) for eps in item["voices"][vname].values())
+        builder.row(
+            InlineKeyboardButton(text=f"🎙 {vname} ({ep_total} {short})", callback_data=f"v:{code}:{vi}")
+        )
+    add_item_action_buttons(builder, user_id, code, item, bot_username=bot_username, include_sub=True)
+    return f"{item_icon(item)} <b>{title}</b>\n\nВыберите озвучку:", builder.as_markup()
+
+
+def build_seasons_view(
+    user_id: int, code: str, item: dict, voice_idx: int, bot_username: str | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    voices = list(item.get("voices", {}).keys())
+    vname = voices[voice_idx]
+    seasons = sorted_season_keys(item["voices"][vname])
+    title = html.escape(format_title(code, item))
+    short = ep_word(item, "short")
+
+    builder = InlineKeyboardBuilder()
+    for si, sname in enumerate(seasons):
+        cnt = len(item["voices"][vname][sname])
+        builder.button(text=f"Сезон {sname} ({cnt} {short})", callback_data=f"s:{code}:{voice_idx}:{si}:0")
+    builder.adjust(2)
+
+    if len(voices) > 1:
+        builder.row(InlineKeyboardButton(text="⬅️ К озвучкам", callback_data=f"vv:{code}"))
+    add_item_action_buttons(builder, user_id, code, item, bot_username=bot_username, include_sub=True)
+
+    voice_line = f"\n🎙 Озвучка: {html.escape(vname)}" if len(voices) > 1 else ""
+    return f"{item_icon(item)} <b>{title}</b>{voice_line}\n\nВыберите сезон:", builder.as_markup()
+
+
+def build_episodes_keyboard(
+    user_id: int,
+    code: str,
+    item: dict,
+    voice_idx: int,
+    season_idx: int,
+    page: int,
+    bot_username: str | None = None,
+) -> InlineKeyboardMarkup:
+    voices = list(item.get("voices", {}).keys())
+    vname = voices[voice_idx]
+    seasons = sorted_season_keys(item["voices"][vname])
+    sname = seasons[season_idx]
+    eps = item["voices"][vname][sname]
+    watched = get_watched_ids(user_id, code)
+    unit_cap = ep_word(item, "cap")
+
+    total_pages = max(1, (len(eps) + EPISODES_PER_PAGE - 1) // EPISODES_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * EPISODES_PER_PAGE
+    chunk = eps[start : start + EPISODES_PER_PAGE]
+
+    builder = InlineKeyboardBuilder()
+    for offset, msg_id in enumerate(chunk):
+        ep_idx = start + offset
+        mark = "✅ " if msg_id in watched else ""
+        builder.button(
+            text=f"{mark}{unit_cap} {ep_idx + 1}",
+            callback_data=f"e:{code}:{voice_idx}:{season_idx}:{ep_idx}",
+        )
+    builder.adjust(3)
+
+    if total_pages > 1:
+        prev_cb = f"s:{code}:{voice_idx}:{season_idx}:{page - 1}" if page > 0 else "noop"
+        next_cb = f"s:{code}:{voice_idx}:{season_idx}:{page + 1}" if page < total_pages - 1 else "noop"
+        builder.row(
+            InlineKeyboardButton(text="⬅️" if page > 0 else "·", callback_data=prev_cb),
+            InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"),
+            InlineKeyboardButton(text="➡️" if page < total_pages - 1 else "·", callback_data=next_cb),
+        )
+
+    nav_btns: list[InlineKeyboardButton] = []
+    if len(seasons) > 1:
+        nav_btns.append(InlineKeyboardButton(text="⬅️ К сезонам", callback_data=f"vs:{code}:{voice_idx}"))
+    if len(voices) > 1:
+        nav_btns.append(InlineKeyboardButton(text="⬅️ К озвучкам", callback_data=f"vv:{code}"))
+    if nav_btns:
+        builder.row(*nav_btns)
+
+    add_item_action_buttons(builder, user_id, code, item, bot_username=bot_username, include_sub=True)
+    return builder.as_markup()
+
+
+def build_episodes_view(
+    user_id: int,
+    code: str,
+    item: dict,
+    voice_idx: int,
+    season_idx: int,
+    page: int,
+    timer_text: str,
+    bot_username: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    voices = list(item.get("voices", {}).keys())
+    vname = voices[voice_idx]
+    seasons = sorted_season_keys(item["voices"][vname])
+    sname = seasons[season_idx]
+    title = html.escape(format_title(code, item))
+
+    info_lines = [f"{item_icon(item)} <b>{title}</b>"]
+    if len(voices) > 1:
+        info_lines.append(f"🎙 Озвучка: {html.escape(vname)}")
+    if len(seasons) > 1:
+        info_lines.append(f"📂 Сезон {html.escape(sname)}")
+    info_lines.append(f"\nВыберите {ep_word(item, 'prompt')} (видео удалится через {timer_text}):")
+    markup = build_episodes_keyboard(
+        user_id, code, item, voice_idx, season_idx, page, bot_username=bot_username
+    )
+    return "\n".join(info_lines), markup
+
+
+def build_next_episode_markup(
+    code: str, item: dict, voice_idx: int, season_idx: int, ep_idx: int
+) -> InlineKeyboardMarkup | None:
+    voices = list(item.get("voices", {}).keys())
+    vname = voices[voice_idx]
+    seasons = sorted_season_keys(item["voices"][vname])
+    sname = seasons[season_idx]
+    eps = item["voices"][vname][sname]
+
+    builder = InlineKeyboardBuilder()
+    if ep_idx + 1 < len(eps):
+        builder.button(
+            text=f"▶️ {ep_word(item, 'next')} ({ep_idx + 2})",
+            callback_data=f"n:{code}:{voice_idx}:{season_idx}:{ep_idx + 1}",
+        )
+        return builder.as_markup()
+    if season_idx + 1 < len(seasons):
+        next_season = seasons[season_idx + 1]
+        builder.button(
+            text=f"▶️ Сезон {next_season} · {ep_word(item, 'cap')} 1",
+            callback_data=f"n:{code}:{voice_idx}:{season_idx + 1}:0",
+        )
+        return builder.as_markup()
+    return None
+
+
+def build_admin_today_view(mode: str = "users", page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    rows = get_today_views_rows()
+    catalog = load_catalog()
+    today_str = datetime.now().strftime("%d.%m.%Y")
+
+    unique_users = len({r[0] for r in rows})
+    total_views = len(rows)
+    movies_v = series_v = shows_v = 0
+    for _, _, _, code, _, _ in rows:
+        item = catalog.get(code)
+        if item:
+            if item["type"] == "movie":
+                movies_v += 1
+            elif item["type"] == "show":
+                shows_v += 1
+            else:
+                series_v += 1
+        elif code.startswith("m_"):
+            movies_v += 1
+        else:
+            series_v += 1
+
+    header = (
+        f"📊 <b>Просмотры за сегодня ({today_str})</b>\n"
+        f"👥 Уникальных зрителей: <b>{unique_users}</b>\n"
+        f"▶️ Всего просмотров: <b>{total_views}</b> "
+        f"(🎬 {movies_v} · 📺 {series_v} · 🎭 {shows_v})\n"
+    )
+
+    builder = InlineKeyboardBuilder()
+    if not rows:
+        builder.row(InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:today:{mode}:0"))
+        return f"{header}\nСегодня просмотров ещё не было.", builder.as_markup()
+
+    entries: list[str] = []
+    if mode == "users":
+        # Группировка по пользователям: кто и что смотрел
+        grouped: dict[int, dict] = {}
+        for uid, fname, uname, code, _, ts in rows:
+            rec = grouped.setdefault(
+                uid, {"fname": fname, "uname": uname, "last_ts": ts, "items": {}, "total": 0}
+            )
+            rec["total"] += 1
+            rec["items"][code] = rec["items"].get(code, 0) + 1
+
+        for uid, rec in grouped.items():
+            uname_s = f" (@{html.escape(rec['uname'])})" if rec["uname"] else ""
+            u_link = f"<a href=\"tg://user?id={uid}\">{html.escape(rec['fname'])}</a>{uname_s}"
+            watched_parts = []
+            for code, cnt in rec["items"].items():
+                item = catalog.get(code)
+                if item:
+                    t_str = f"{item_icon(item)} {html.escape(format_title(code, item))}"
+                else:
+                    t_str = html.escape(code)
+                watched_parts.append(f"{t_str} ×{cnt}" if cnt > 1 else t_str)
+            time_s = datetime.fromtimestamp(rec["last_ts"]).strftime("%H:%M")
+            entries.append(f"• {u_link} ({time_s}): {', '.join(watched_parts)}")
+        sub_header = "\n👥 <b>Кто и что смотрел сегодня:</b>"
+    else:
+        # Хронологическая лента просмотров
+        for uid, fname, uname, code, _, ts in rows:
+            time_s = datetime.fromtimestamp(ts).strftime("%H:%M")
+            uname_s = f" (@{html.escape(uname)})" if uname else ""
+            u_link = f"<a href=\"tg://user?id={uid}\">{html.escape(fname)}</a>{uname_s}"
+            item = catalog.get(code)
+            t_str = f"{item_icon(item)} {html.escape(format_title(code, item))}" if item else html.escape(code)
+            entries.append(f"• <code>{time_s}</code> {u_link} → {t_str}")
+        sub_header = "\n🕒 <b>Лента просмотров за сегодня:</b>"
+
+    total_pages = max(1, (len(entries) + ADMIN_TODAY_PER_PAGE - 1) // ADMIN_TODAY_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * ADMIN_TODAY_PER_PAGE
+    chunk = entries[start : start + ADMIN_TODAY_PER_PAGE]
+
+    if total_pages > 1:
+        prev_cb = f"adm:today:{mode}:{page - 1}" if page > 0 else "noop"
+        next_cb = f"adm:today:{mode}:{page + 1}" if page < total_pages - 1 else "noop"
+        builder.row(
+            InlineKeyboardButton(text="⬅️" if page > 0 else "·", callback_data=prev_cb),
+            InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"),
+            InlineKeyboardButton(text="➡️" if page < total_pages - 1 else "·", callback_data=next_cb),
+        )
+
+    other_mode = "log" if mode == "users" else "users"
+    toggle_text = "🕒 Лента по времени" if mode == "users" else "👥 Группировать по зрителям"
+    builder.row(
+        InlineKeyboardButton(text=toggle_text, callback_data=f"adm:today:{other_mode}:0"),
+        InlineKeyboardButton(text="🔄 Обновить", callback_data=f"adm:today:{mode}:{page}"),
+    )
+
+    text = f"{header}{sub_header}\n" + "\n".join(chunk)
+    return text, builder.as_markup()
