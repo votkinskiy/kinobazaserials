@@ -238,6 +238,27 @@ def upsert_user(user) -> None:
     conn.commit()
 
 
+def touch_user_from_dict(tg_user: dict | None) -> None:
+    """Обновляет last_seen пользователя при любой активности в Mini App."""
+    if not tg_user or "id" not in tg_user:
+        return
+    conn = get_db()
+    now = time.time()
+    conn.execute(
+        """
+        INSERT INTO users (user_id, username, first_name, first_seen, last_seen, is_blocked)
+        VALUES (?, ?, ?, ?, ?, 0)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = COALESCE(excluded.username, users.username),
+            first_name = COALESCE(excluded.first_name, users.first_name),
+            last_seen = excluded.last_seen,
+            is_blocked = 0
+        """,
+        (int(tg_user["id"]), tg_user.get("username"), tg_user.get("first_name"), now, now),
+    )
+    conn.commit()
+
+
 def get_user_name(user_id: int) -> str:
     row = get_db().execute("SELECT first_name FROM users WHERE user_id = ?", (user_id,)).fetchone()
     return row[0] if (row and row[0]) else "Зритель"
@@ -259,6 +280,56 @@ def get_users_stats() -> tuple[int, int]:
     total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     active_24h = conn.execute("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (time.time() - 86400,)).fetchone()[0]
     return total, active_24h
+
+
+def build_admin_online_view(online_minutes: int = 5) -> tuple[str, InlineKeyboardMarkup]:
+    conn = get_db()
+    now = time.time()
+    online_since = now - online_minutes * 60
+    today_ts = get_today_start_ts()
+
+    total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    active = conn.execute("SELECT COUNT(*) FROM users WHERE is_blocked = 0").fetchone()[0]
+    blocked = total - active
+    new_today = conn.execute("SELECT COUNT(*) FROM users WHERE first_seen >= ?", (today_ts,)).fetchone()[0]
+    active_24h = conn.execute("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (now - 86400,)).fetchone()[0]
+    online_rows = conn.execute(
+        """
+        SELECT user_id, COALESCE(first_name, 'Зритель'), username, last_seen
+        FROM users
+        WHERE last_seen >= ?
+        ORDER BY last_seen DESC
+        LIMIT 25
+        """,
+        (online_since,),
+    ).fetchall()
+
+    lines = [
+        "🟢 <b>Онлайн и подписчики бота</b>\n",
+        f"👥 Всего подписчиков: <b>{total}</b>",
+        f"✅ Активных: <b>{active}</b> · 🚫 Заблокировали: <b>{blocked}</b>",
+        f"🆕 Новых сегодня: <b>+{new_today}</b>",
+        f"📅 Активных за 24 ч.: <b>{active_24h}</b>\n",
+        f"🟢 <b>Сейчас онлайн (за {online_minutes} мин.): {len(online_rows)}</b>",
+    ]
+
+    if online_rows:
+        for uid, fname, uname, last_seen in online_rows:
+            uname_s = f" (@{html.escape(uname)})" if uname else ""
+            u_link = f"<a href=\"tg://user?id={uid}\">{html.escape(fname)}</a>{uname_s}"
+            ago = max(0, int(now - last_seen))
+            ago_s = f"{ago} сек. назад" if ago < 60 else f"{ago // 60} мин. назад"
+            lines.append(f"• {u_link} — <i>{ago_s}</i>")
+    else:
+        lines.append("<i>Никого нет в сети прямо сейчас.</i>")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:online")],
+            [InlineKeyboardButton(text="📊 Просмотры за сегодня", callback_data="adm:today:users:0")],
+        ]
+    )
+    return "\n".join(lines), kb
 
 
 def mark_watched(user_id: int, code: str, msg_id: int) -> None:
