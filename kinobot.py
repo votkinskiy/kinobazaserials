@@ -1028,12 +1028,14 @@ async def admin_help(message: Message) -> None:
         return
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="🟢 Онлайн и подписчики", callback_data="adm:online")],
             [InlineKeyboardButton(text="📊 Просмотры за сегодня (кто и что)", callback_data="adm:today:users:0")],
             [InlineKeyboardButton(text="📡 Отслеживание новых серий", callback_data="trk:list:0")],
         ]
     )
     await message.answer(
         "<b>Команды администратора</b>\n\n"
+        "• <code>/online</code> — онлайн и подписчики бота\n"
         "• <code>/tracked</code> — список сериалов/шоу и статус слежки\n"
         "• <code>/track код [название]</code> — найти и привязать вручную в TMDB/TVMaze\n"
         "• <code>/track_day код пт</code> — напоминать по дням недели (можно: <code>вт, пт</code>)\n"
@@ -1058,6 +1060,14 @@ async def admin_help(message: Message) -> None:
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
+@router.message(Command("online"))
+async def admin_online_cmd(message: Message) -> None:
+    if not is_admin(message):
+        return
+    text, markup = cat.build_admin_online_view()
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @router.message(Command("tracked"))
@@ -1676,6 +1686,7 @@ async def admin_stats(message: Message) -> None:
             lines.append(f"{i}. {label} — {cnt} просм.")
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="🟢 Онлайн и подписчики", callback_data="adm:online")],
             [InlineKeyboardButton(text="👀 Кто и что смотрел сегодня", callback_data="adm:today:users:0")],
             [InlineKeyboardButton(text="📡 Отслеживание новых серий", callback_data="trk:list:0")],
         ]
@@ -1803,6 +1814,19 @@ async def cb_menu_home(callback: CallbackQuery, bot: Bot) -> None:
         await clear_old_messages(bot, chat_id)
         await send_main_menu(bot, chat_id, callback.from_user.id, callback.from_user.full_name)
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm:online")
+async def cb_admin_online(callback: CallbackQuery) -> None:
+    if not isinstance(callback.message, Message) or callback.from_user.id not in ADMIN_IDS:
+        await callback.answer()
+        return
+    text, markup = cat.build_admin_online_view()
+    try:
+        await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
+    await callback.answer("Обновлено")
 
 
 @router.callback_query(F.data.startswith("trk:list:"))
