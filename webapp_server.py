@@ -54,7 +54,10 @@ def verify_init_data(init_data: str, bot_token: str) -> dict | None:
 
 def _get_user_from_request(request: web.Request) -> dict | None:
     init_data = request.headers.get("X-Telegram-Init-Data", "")
-    return verify_init_data(init_data, request.app["bot_token"])
+    user = verify_init_data(init_data, request.app["bot_token"])
+    if user:
+        cat.touch_user_from_dict(user)
+    return user
 
 
 async def handle_index(request: web.Request) -> web.StreamResponse:
@@ -255,8 +258,6 @@ async def handle_rate(request: web.Request) -> web.Response:
     return web.json_response({"likes": likes, "dislikes": dislikes, "my_vote": my_vote})
 
 
-# --- Стол заказов ---
-
 async def handle_request_order(request: web.Request) -> web.Response:
     tg_user = _get_user_from_request(request)
     if not tg_user or "id" not in tg_user:
@@ -288,8 +289,6 @@ async def handle_request_order(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-# --- Поддержка (Telegram Stars) ---
-
 async def handle_donate_star(request: web.Request) -> web.Response:
     tg_user = _get_user_from_request(request)
     if not tg_user or "id" not in tg_user:
@@ -315,8 +314,6 @@ async def handle_donate_star(request: web.Request) -> web.Response:
         logging.error("Ошибка создания ссылки Stars: %s", exc)
         return web.json_response({"error": "invoice_failed"}, status=500)
 
-
-# --- Киновечер на двоих ---
 
 def _duo_pick_next(sid: str, uid: int) -> str | None:
     catalog_data = cat.load_catalog()
