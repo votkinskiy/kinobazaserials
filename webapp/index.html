@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>КИНОБАЗА</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #141b26;
+      --surface-2: #1d2738;
+      --gold: #f5b841;
+      --gold-dark: #cf8d1c;
+      --text: #f3f6fb;
+      --muted: #8b9bb4;
+      --border: rgba(255, 255, 255, 0.08);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 84px;
+      min-height: 100vh;
+    }
+    #snowCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 40;
+    }
+    .ny-garland-wrap {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      width: 100%;
+      pointer-events: none;
+      z-index: 10;
+      overflow: hidden;
+      line-height: 0;
+    }
+    .ny-garland {
+      width: 100%;
+      height: auto;
+      max-height: 82px;
+      object-fit: cover;
+      object-position: top center;
+      display: block;
+      animation: garlandGlow 3.2s ease-in-out infinite;
+    }
+    @keyframes garlandGlow {
+      0%, 100% { filter: drop-shadow(0 4px 10px rgba(255, 200, 90, 0.25)) brightness(1); }
+      50% { filter: drop-shadow(0 6px 16px rgba(255, 210, 100, 0.55)) brightness(1.08); }
+    }
+    .header {
+      position: relative;
+      padding: clamp(50px, 14.5vw, 76px) 16px 12px;
+      background:
+        radial-gradient(ellipse at 50% 0%, rgba(255, 196, 84, 0.22) 0%, rgba(28, 62, 110, 0.22) 45%, transparent 78%);
+      text-align: center;
+      overflow: hidden;
+    }
+    .logo-wrap {
+      position: relative;
+      display: inline-block;
+      margin-top: 2px;
+    }
+    .santa-hat {
+      position: absolute;
+      top: -17px;
+      left: -16px;
+      width: 34px;
+      height: 34px;
+      object-fit: contain;
+      transform: rotate(-12deg);
+      pointer-events: none;
+      filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.5));
+      z-index: 2;
+    }
+    .logo {
+      font-size: 29px;
+      font-weight: 900;
+      letter-spacing: 2.2px;
+      background: linear-gradient(180deg, #fff1be 0%, #f7be4a 55%, #c98314 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      filter: drop-shadow(0 2px 10px rgba(245, 184, 65, 0.35));
+      margin: 0;
+    }
+    .subtitle {
+      font-size: 11px;
+      letter-spacing: 1.5px;
+      color: #b7c7e0;
+      text-transform: uppercase;
+      margin-top: 3px;
+    }
+    .greet-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 14px 0 6px;
+      gap: 8px;
+    }
+    .greet { text-align: left; font-size: 17px; font-weight: 700; }
+    .quick-btns { display: flex; gap: 8px; }
+    .icon-pill {
+      width: 38px;
+      height: 38px;
+      padding: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(180deg, rgba(35, 48, 70, 0.92) 0%, rgba(18, 25, 38, 0.96) 100%);
+      border: 1px solid rgba(255, 226, 145, 0.2);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      color: var(--text);
+      border-radius: 12px;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .icon-pill:active {
+      transform: scale(0.92);
+    }
+    .icon-pill.vip-btn {
+      border-color: rgba(245, 184, 65, 0.48);
+      box-shadow: 0 4px 14px rgba(245, 184, 65, 0.2), inset 0 1px 0 rgba(255, 232, 160, 0.25);
+    }
+    .pill-ico {
+      width: 24px;
+      height: 24px;
+      object-fit: contain;
+      display: block;
+      filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+    }
+    .vip-pill {
+      display: inline-block;
+      background: linear-gradient(180deg, #ffe291, #d4931d);
+      color: #111;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 3px 8px;
+      border-radius: 999px;
+      margin-left: 6px;
+      vertical-align: middle;
+    }
+    .search-box { position: relative; margin: 0 16px 12px; }
+    .search-box input {
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px 12px 38px;
+      color: var(--text);
+      font-size: 15px;
+      outline: none;
+    }
+    .search-box input:focus { border-color: var(--gold); }
+    .search-ico { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); opacity: 0.65; }
+    .chips { display: flex; gap: 8px; overflow-x: auto; padding: 0 16px 12px; scrollbar-width: none; }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip-ico {
+      width: 18px;
+      height: 18px;
+      object-fit: contain;
+      flex-shrink: 0;
+      display: block;
+    }
+    .chip.active { background: var(--gold); color: #111; border-color: var(--gold); }
+    .sec-title {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 10px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .sec-count { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .continue-row { display: flex; gap: 10px; overflow-x: auto; padding: 0 16px 8px; scrollbar-width: none; }
+    .continue-row::-webkit-scrollbar { display: none; }
+    .cont-card {
+      flex: 0 0 230px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      cursor: pointer;
+    }
+    .cont-thumb {
+      width: 48px;
+      height: 64px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      overflow: hidden;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+    }
+    .cont-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .cont-info { min-width: 0; flex: 1; }
+    .cont-title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cont-sub { font-size: 12px; color: var(--gold); margin-top: 3px; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 0 16px; }
+    @media (min-width: 560px) { .grid { grid-template-columns: repeat(3, 1fr); } }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      overflow: hidden;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      transition: transform 0.12s ease;
+    }
+    .card:active { transform: scale(0.97); }
+    .poster-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 2 / 3;
+      background: linear-gradient(135deg, #1d2738, #0f1520);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-size: 40px;
+    }
+    .poster-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .badge-left {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      background: rgba(11, 15, 23, 0.84);
+      padding: 3px 7px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge-right {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: rgba(245, 184, 65, 0.94);
+      color: #111;
+      padding: 3px 7px;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 800;
+    }
+    .card-body { padding: 10px; }
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1.25;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .card-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .empty { text-align: center; padding: 36px 20px; color: var(--muted); }
+    .box-pad { padding: 0 16px; display: flex; flex-direction: column; gap: 12px; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 14px; }
+    .panel-vip {
+      background: linear-gradient(135deg, rgba(245, 184, 65, 0.14), rgba(20, 27, 38, 0.95));
+      border: 1px solid rgba(245, 184, 65, 0.38);
+      border-radius: 16px;
+      padding: 14px;
+    }
+    .stat-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; text-align: center; }
+    .stat-pill { background: var(--surface-2); border-radius: 12px; padding: 10px 6px; }
+    .stat-num { font-size: 18px; font-weight: 800; color: var(--gold); }
+    .stat-lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .ach-item { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .ach-item:last-child { border-bottom: none; }
+    .ach-locked { opacity: 0.45; }
+    .duo-card { text-align: center; }
+    .duo-poster {
+      width: 170px;
+      height: 255px;
+      margin: 0 auto 12px;
+      border-radius: 14px;
+      background: var(--surface-2);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 54px;
+    }
+    .duo-poster img { width: 100%; height: 100%; object-fit: cover; }
+    .input-area {
+      width: 100%;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      color: var(--text);
+      font-size: 14px;
+      font-family: inherit;
+      resize: vertical;
+      min-height: 80px;
+      outline: none;
+    }
+    .input-area:focus { border-color: var(--gold); }
+    .stars-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
+    .bottom-nav {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: 68px;
+      background: rgba(16, 22, 33, 0.96);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-around;
+      align-items: center;
+      z-index: 20;
+    }
+    .nav-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 6px 6px;
+    }
+    .nav-btn.active { color: var(--gold); }
+    .nav-btn .ico { width: 22px; height: 22px; object-fit: contain; display: block; }
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-bg.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      background: var(--surface);
+      border-top-left-radius: 22px;
+      border-top-right-radius: 22px;
+      border-top: 1px solid var(--border);
+      padding: 18px 16px 26px;
+      max-height: 88vh;
+      overflow-y: auto;
+    }
+    .modal-head { display: flex; gap: 14px; }
+    .modal-poster {
+      width: 96px;
+      height: 144px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      flex-shrink: 0;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 36px;
+    }
+    .modal-poster img { width: 100%; height: 100%; object-fit: cover; }
+    .modal-info h2 { margin: 0 0 6px; font-size: 19px; line-height: 1.25; }
+    .modal-tags { font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .modal-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+    .btn-primary {
+      width: 100%;
+      background: linear-gradient(180deg, #f8c659, var(--gold-dark));
+      color: #111;
+      border: none;
+      border-radius: 14px;
+      padding: 14px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .btn-primary:disabled { opacity: 0.7; cursor: wait; }
+    .btn-row { display: flex; gap: 8px; }
+    .btn-sec {
+      flex: 1;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-sec.on { border-color: var(--gold); color: var(--gold); }
+    .btn-close { background: none; border: none; color: var(--muted); padding: 6px; font-size: 14px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <canvas id="snowCanvas" aria-hidden="true"></canvas>
+  <div class="header">
+    <div class="ny-garland-wrap">
+      <img class="ny-garland" src="/icons/garland.png" alt="">
+    </div>
+    <div class="logo-wrap">
+      <img class="santa-hat" src="/icons/santa_hat.png" alt="">
+      <h1 class="logo">КИНОБАЗА</h1>
+    </div>
+    <div class="subtitle">❄️ Новогодний кинотеатр ❄️</div>
+    <div class="greet-row">
+      <div class="greet" id="greet">Привет, Зритель! 🎄</div>
+      <div class="quick-btns">
+        <button class="icon-pill" onclick="openRandom()" title="Случайный фильм"><img class="pill-ico" src="/icons/dice.png" alt="Случайный"></button>
+        <button class="icon-pill" onclick="openRequestModal()" title="Заказать фильм"><img class="pill-ico" src="/icons/request.png" alt="Заказ"></button>
+        <button class="icon-pill vip-btn" onclick="openDonateModal()" title="VIP статус"><img class="pill-ico" src="/icons/crown.png" alt="VIP"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="viewHome">
+    <div class="search-box">
+      <span class="search-ico">🔎</span>
+      <input id="searchInput" type="search" placeholder="Искать фильм, сериал, шоу..." />
+    </div>
+    <div class="chips" id="chips">
+      <button class="chip active" data-cat="all"><img class="chip-ico" src="/icons/new.png" alt="">Новинки</button>
+      <button class="chip" data-cat="series"><img class="chip-ico" src="/icons/series.png" alt="">Сериалы</button>
+      <button class="chip" data-cat="movie"><img class="chip-ico" src="/icons/movie.png" alt="">Фильмы</button>
+      <button class="chip" data-cat="show"><img class="chip-ico" src="/icons/show.png" alt="">Шоу</button>
+      <button class="chip" data-cat="top"><img class="chip-ico" src="/icons/top.png" alt="">Популярное</button>
+      <button class="chip" data-cat="choice"><img class="chip-ico" src="/icons/choice.png" alt="">Выбор зрителей</button>
+    </div>
+    <div id="continueBlock" style="display:none;">
+      <div class="sec-title"><span>▶️ Продолжить просмотр</span></div>
+      <div class="continue-row" id="continueRow"></div>
+    </div>
+    <div class="sec-title">
+      <span id="gridTitle">Новинки каталога</span>
+      <span class="sec-count" id="gridCount"></span>
+    </div>
+    <div class="grid" id="grid"></div>
+  </div>
+
+  <div id="viewDuo" style="display:none;"></div>
+  <div id="viewProfile" style="display:none;"></div>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="home"><img class="ico" src="/icons/home.png" alt="">Главная</button>
+    <button class="nav-btn" data-tab="duo"><img class="ico" src="/icons/duo.png" alt="">Киновечер</button>
+    <button class="nav-btn" data-tab="fav"><img class="ico" src="/icons/fav.png" alt="">Избранное</button>
+    <button class="nav-btn" data-tab="subs"><img class="ico" src="/icons/subs.png" alt="">Подписки</button>
+    <button class="nav-btn" data-tab="profile"><img class="ico" src="/icons/profile.png" alt="">Профиль</button>
+  </nav>
+
+  <div class="modal-bg" id="modalBg">
+    <div class="modal" id="modalBody"></div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) { tg.ready(); tg.expand(); tg.setHeaderColor("#0b0f17"); }
+    const initData = tg ? (tg.initData || "") : "";
+
+    let state = {
+      bot_username: "",
+      profile: null,
+      continue: [],
+      items: [],
+      stars_amounts: [25, 50, 100, 250],
+      vip_price_stars: 100,
+      vip_days: 30,
+      sbp_details: "",
+      tab: "home",
+      cat: "all",
+      q: "",
+      duo: { session_id: null, share_url: "", next_code: null, matched_code: null }
+    };
+
+    const iconOf = (t) => t === "movie" ? "🎬" : (t === "show" ? "🎭" : "📺");
+    const kindOf = (t) => t === "movie" ? "Фильм" : (t === "show" ? "Шоу" : "Сериал");
+    const esc = (s) => String(s || "").replace(/[&<>"']/g, m => ({ "&": "\x26amp;", "<": "\x26lt;", ">": "\x26gt;", '"': "\x26quot;", "'": "\x26#39;" }[m]));
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        ...opts,
+        headers: { "Content-Type": "application/json", "X-Telegram-Init-Data": initData, ...(opts.headers || {}) }
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    }
+
+    function openInBot(startParam) {
+      const link = `https://t.me/${state.bot_username}?start=${startParam}`;
+      if (tg && tg.openTelegramLink) {
+        tg.openTelegramLink(link);
+        tg.close();
+      } else {
+        window.open(link, "_blank");
+      }
+    }
+
+    async function watchInBot(code, btn) {
+      if (!initData) { openInBot(code); return; }
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ Отправляю в чат...";
+      try {
+        await api("/api/watch", { method: "POST", body: JSON.stringify({ code }) });
+        if (tg && tg.close) tg.close();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = orig;
+        openInBot(code);
+      }
+    }
+
+    function openRandom() {
+      if (!state.items.length) return;
+      const pick = state.items[Math.floor(Math.random() * state.items.length)];
+      openModal(pick.code, true);
+    }
+
+    function renderContinue() {
+      const box = document.getElementById("continueBlock");
+      const row = document.getElementById("continueRow");
+      if (state.tab !== "home" || state.q || !state.continue.length) {
+        box.style.display = "none";
+        return;
+      }
+      box.style.display = "block";
+      row.innerHTML = state.continue.map(c => `
+        <div class="cont-card" onclick="openModal('${c.code}')">
+          <div class="cont-thumb">${c.has_poster ? `<img src="/api/poster/${c.code}" loading="lazy">` : iconOf(c.type)}</div>
+          <div class="cont-info">
+            <div class="cont-title">${esc(c.title)}</div>
+            <div class="cont-sub">${esc(c.subtitle)}</div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderGrid() {
+      const grid = document.getElementById("grid");
+      const titleEl = document.getElementById("gridTitle");
+      const countEl = document.getElementById("gridCount");
+      let list = [...state.items];
+
+      if (state.tab === "fav") {
+        list = list.filter(i => i.is_fav);
+        titleEl.textContent = "❤️ Избранное";
+      } else if (state.tab === "subs") {
+        list = list.filter(i => i.is_sub);
+        titleEl.textContent = "🔔 Мои подписки";
+      } else {
+        if (state.cat === "top") {
+          list.sort((a, b) => b.views - a.views);
+          titleEl.textContent = "🔥 Популярное";
+        } else if (state.cat === "choice") {
+          list = list.filter(i => i.likes > 0).sort((a, b) => (b.likes - b.dislikes) - (a.likes - a.dislikes));
+          titleEl.textContent = "🏆 Выбор зрителей";
+        } else if (state.cat !== "all") {
+          list = list.filter(i => i.type === state.cat);
+          titleEl.textContent = state.cat === "series" ? "📺 Сериалы" : (state.cat === "movie" ? "🎬 Фильмы" : "🎭 Шоу");
+        } else {
+          titleEl.textContent = "🆕 Новинки каталога";
+        }
+      }
+
+      const q = state.q.trim().toLowerCase();
+      if (q) {
+        list = list.filter(i => i.title.toLowerCase().includes(q) || i.code.includes(q) || String(i.year || "").includes(q));
+        titleEl.textContent = `🔎 Поиск: ${state.q}`;
+      }
+
+      countEl.textContent = `${list.length} шт.`;
+      if (!list.length) {
+        grid.innerHTML = `<div class="empty" style="grid-column:1/-1">Здесь пока пусто.<br><button class="btn-primary" style="margin-top:12px;max-width:220px;" onclick="openRequestModal()">📩 Заказать фильм/сериал</button></div>`;
+        return;
+      }
+
+      grid.innerHTML = list.map(i => `
+        <div class="card" onclick="openModal('${i.code}')">
+          <div class="poster-wrap">
+            ${i.has_poster ? `<img src="/api/poster/${i.code}" loading="lazy">` : iconOf(i.type)}
+            <div class="badge-left">${iconOf(i.type)} ${i.year || kindOf(i.type)}</div>
+            ${i.likes ? `<div class="badge-right">👍 ${i.likes}</div>` : ""}
+          </div>
+          <div class="card-body">
+            <div class="card-title">${esc(i.title)}</div>
+            <div class="card-meta">${i.episodes ? `${i.episodes} ${i.type === "show" ? "вып." : "сер."}` : "Фильм"}</div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderDuo() {
+      const el = document.getElementById("viewDuo");
+      const d = state.duo;
+      if (!d.session_id) {
+        el.innerHTML = `
+          <div class="box-pad">
+            <div class="panel" style="text-align:center;">
+              <div style="font-size:38px;margin-bottom:6px;">🎬</div>
+              <div style="font-size:18px;font-weight:800;">Киновечер на двоих</div>
+              <div style="font-size:13px;color:var(--muted);margin:8px 0 16px;line-height:1.45;">
+                Создай комнату, отправь ссылку другу и оценивайте фильмы вместе. Как только оба нажмёте 👍 — сразу появится совпадение!
+              </div>
+              <button class="btn-primary" onclick="duoCreate()">✨ Создать комнату</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (d.matched_code) {
+        const it = state.items.find(i => i.code === d.matched_code);
+        el.innerHTML = `
+          <div class="box-pad">
+            <div class="panel duo-card">
+              <div style="color:var(--gold);font-weight:800;font-size:18px;margin-bottom:10px;">🎉 Совпадение!</div>
+              <div class="duo-poster">${it && it.has_poster ? `<img src="/api/poster/${it.code}">` : (it ? iconOf(it.type) : "🎬")}</div>
+              <div style="font-size:18px;font-weight:800;margin-bottom:12px;">${esc(it ? it.title : d.matched_code)}</div>
+              <button class="btn-primary" onclick="watchInBot('${d.matched_code}', this)">▶️ Смотреть сейчас</button>
+              <button class="btn-sec" style="width:100%;margin-top:8px;" onclick="duoCreate()">✨ Новая комната</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const it = state.items.find(i => i.code === d.next_code);
+      if (!it) {
+        el.innerHTML = `
+          <div class="box-pad">
+            <div class="panel" style="text-align:center;">
+              <div style="font-size:16px;font-weight:700;margin-bottom:8px;">Вы оценили все тайтлы!</div>
+              <div style="font-size:13px;color:var(--muted);margin-bottom:14px;">Как только друг оценит те же варианты — бот пришлёт уведомление.</div>
+              <button class="btn-sec" style="width:100%;" onclick="shareDuo()">📤 Отправить ссылку другу</button>
+              <button class="btn-primary" style="margin-top:8px;" onclick="duoCreate()">✨ Новая комната</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      el.innerHTML = `
+        <div class="box-pad">
+          <div class="panel duo-card">
+            <div class="duo-poster">${it.has_poster ? `<img src="/api/poster/${it.code}">` : iconOf(it.type)}</div>
+            <div style="font-size:18px;font-weight:800;">${esc(it.title)}</div>
+            <div style="font-size:13px;color:var(--muted);margin:4px 0 14px;">
+              ${iconOf(it.type)} ${kindOf(it.type)}${it.year ? ` · ${it.year}` : ""}${it.episodes ? ` · ${it.episodes} ${it.type === "show" ? "вып." : "сер."}` : ""}
+            </div>
+            <div class="btn-row">
+              <button class="btn-sec" onclick="duoVote('${it.code}', -1)">👎 Пропустить</button>
+              <button class="btn-primary" style="flex:1;" onclick="duoVote('${it.code}', 1)">👍 Хочу смотреть</button>
+            </div>
+            <button class="btn-sec" style="width:100%;margin-top:10px;" onclick="shareDuo()">📤 Пригласить друга</button>
+          </div>
+        </div>
+      `;
+    }
+
+    async function duoCreate() {
+      const res = await api("/api/duo/create", { method: "POST" });
+      state.duo = { session_id: res.session_id, share_url: res.share_url, next_code: res.next_code, matched_code: null };
+      renderDuo();
+    }
+    async function duoJoin(sid) {
+      try {
+        const res = await api("/api/duo/join", { method: "POST", body: JSON.stringify({ session_id: sid }) });
+        state.duo = { session_id: res.session_id, share_url: res.share_url, next_code: res.next_code, matched_code: null };
+        switchTab("duo");
+      } catch (e) {}
+    }
+    async function duoVote(code, vote) {
+      const res = await api("/api/duo/vote", { method: "POST", body: JSON.stringify({ session_id: state.duo.session_id, code, vote }) });
+      state.duo.matched_code = res.matched ? res.matched_code : null;
+      state.duo.next_code = res.next_code;
+      renderDuo();
+    }
+    function shareDuo() {
+      if (!state.duo.share_url) return;
+      if (tg && tg.openTelegramLink) tg.openTelegramLink(state.duo.share_url);
+      else window.open(state.duo.share_url, "_blank");
+    }
+
+    function renderProfile() {
+      const el = document.getElementById("viewProfile");
+      const p = state.profile;
+      const actionsHtml = `
+        <div class="btn-row">
+          <button class="btn-sec" onclick="openRequestModal()">📩 Стол заказов</button>
+          <button class="btn-sec" onclick="openDonateModal()">☕ Поддержать</button>
+        </div>
+      `;
+      if (!p) {
+        el.innerHTML = `<div class="box-pad"><div class="panel">Откройте приложение внутри Telegram, чтобы увидеть профиль и ачивки.</div>${actionsHtml}</div>`;
+        return;
+      }
+      const vipBlock = p.is_vip
+        ? `<div class="panel-vip">
+             <div style="font-size:15px;font-weight:800;color:var(--gold);">👑 VIP-доступ активен до ${esc(p.vip_until)}</div>
+             <div style="font-size:12px;color:var(--muted);margin-top:4px;">Вы можете скачивать и пересылать любые фильмы и серии из бота.</div>
+             <button class="btn-sec" style="width:100%;margin-top:10px;" onclick="buyVip(this)">Продлить VIP (+${state.vip_days} дн. · ⭐ ${state.vip_price_stars})</button>
+           </div>`
+        : `<div class="panel-vip">
+             <div style="font-size:15px;font-weight:800;color:var(--gold);">👑 VIP-доступ · скачивание видео</div>
+             <div style="font-size:12px;color:var(--muted);margin-top:4px;">Снимает защиту с видео: можно сохранять фильмы и серии на телефон в дорогу и пересылать друзьям.</div>
+             <button class="btn-primary" style="margin-top:10px;" onclick="buyVip(this)">👑 Подключить VIP на ${state.vip_days} дн. · ⭐ ${state.vip_price_stars}</button>
+           </div>`;
+
+      el.innerHTML = `
+        <div class="box-pad">
+          <div class="panel">
+            <div style="font-size:18px;font-weight:800;">${esc(p.name)}${p.is_vip ? '<span class="vip-pill">VIP</span>' : ''}</div>
+            <div style="color:var(--gold);font-weight:700;margin-top:4px;">${esc(p.rank_name)}</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">${esc(p.rank_next)}</div>
+            <div class="stat-row">
+              <div class="stat-pill"><div class="stat-num">${p.movies}</div><div class="stat-lbl">🎬 Фильмы</div></div>
+              <div class="stat-pill"><div class="stat-num">${p.series}</div><div class="stat-lbl">📺 Сериалы</div></div>
+              <div class="stat-pill"><div class="stat-num">${p.shows}</div><div class="stat-lbl">🎭 Шоу</div></div>
+            </div>
+          </div>
+          ${vipBlock}
+          ${actionsHtml}
+          <div class="panel">
+            <div style="font-weight:700;margin-bottom:6px;">🏅 Ачивки</div>
+            ${p.achievements.map(a => `
+              <div class="ach-item ${a.unlocked ? "" : "ach-locked"}">
+                <div style="font-size:24px;">${a.unlocked ? a.emoji : "🔒"}</div>
+                <div>
+                  <div style="font-weight:700;font-size:14px;">${esc(a.title)}</div>
+                  <div style="font-size:12px;color:var(--muted);">${esc(a.desc)}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    function switchTab(tab) {
+      state.tab = tab;
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+      render();
+    }
+
+    function render() {
+      const isProf = state.tab === "profile";
+      const isDuo = state.tab === "duo";
+      document.getElementById("viewHome").style.display = (!isProf && !isDuo) ? "block" : "none";
+      document.getElementById("viewDuo").style.display = isDuo ? "block" : "none";
+      document.getElementById("viewProfile").style.display = isProf ? "block" : "none";
+      document.getElementById("chips").style.display = state.tab === "home" ? "flex" : "none";
+      if (isProf) renderProfile();
+      else if (isDuo) renderDuo();
+      else { renderContinue(); renderGrid(); }
+    }
+
+    function openModal(code, isRandom = false) {
+      const item = state.items.find(i => i.code === code);
+      if (!item) return;
+      const body = document.getElementById("modalBody");
+      const isEpisodic = item.type !== "movie";
+      body.innerHTML = `
+        <div class="modal-head">
+          <div class="modal-poster">${item.has_poster ? `<img src="/api/poster/${item.code}">` : iconOf(item.type)}</div>
+          <div class="modal-info">
+            <h2>${esc(item.title)}</h2>
+            <div class="modal-tags">
+              ${iconOf(item.type)} ${kindOf(item.type)}${item.year ? ` · ${item.year}` : ""}<br>
+              ${isEpisodic ? `Доступно: ${item.episodes} ${item.type === "show" ? "вып." : "сер."}<br>` : ""}
+              👁 Просмотров: ${item.views}
+            </div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn-primary" onclick="watchInBot('${item.code}', this)">▶️ Смотреть</button>
+          ${isRandom ? `<button class="btn-sec" onclick="openRandom()">🎲 Другой случайный вариант</button>` : ""}
+          <div class="btn-row">
+            <button class="btn-sec ${item.my_vote === 1 ? "on" : ""}" onclick="doRate('${item.code}', 1)">👍 ${item.likes}</button>
+            <button class="btn-sec ${item.my_vote === -1 ? "on" : ""}" onclick="doRate('${item.code}', -1)">👎 ${item.dislikes}</button>
+            <button class="btn-sec ${item.is_fav ? "on" : ""}" onclick="doFav('${item.code}')">${item.is_fav ? "❤️ В избр." : "🤍 В избр."}</button>
+          </div>
+          ${isEpisodic ? `<button class="btn-sec ${item.is_sub ? "on" : ""}" onclick="doSub('${item.code}')">${item.is_sub ? "🔕 Отписаться от новых серий" : "🔔 Уведомить о новых сериях"}</button>` : ""}
+          <button class="btn-close" onclick="closeModal()">Закрыть</button>
+        </div>
+      `;
+      document.getElementById("modalBg").classList.add("open");
+    }
+
+    function openRequestModal() {
+      const body = document.getElementById("modalBody");
+      body.innerHTML = `
+        <h2 style="margin:0 0 8px;font-size:18px;">📩 Стол заказов</h2>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:10px;">Напиши название фильма, сериала или шоу (можно с годом) — заявка сразу улетит админу.</div>
+        <textarea id="reqText" class="input-area" placeholder="Например: Фоллаут, 2 сезон"></textarea>
+        <div id="reqMsg" style="font-size:13px;margin-top:8px;color:var(--gold);"></div>
+        <div class="modal-actions">
+          <button class="btn-primary" onclick="sendRequest(this)">Отправить заявку</button>
+          <button class="btn-close" onclick="closeModal()">Закрыть</button>
+        </div>
+      `;
+      document.getElementById("modalBg").classList.add("open");
+    }
+
+    async function sendRequest(btn) {
+      const txt = (document.getElementById("reqText").value || "").trim();
+      const msg = document.getElementById("reqMsg");
+      if (txt.length < 2) { msg.textContent = "Введите название (от 2 символов)."; return; }
+      btn.disabled = true;
+      try {
+        await api("/api/request", { method: "POST", body: JSON.stringify({ text: txt }) });
+        msg.textContent = "✅ Заявка отправлена! Спасибо.";
+        document.getElementById("reqText").value = "";
+      } catch (e) {
+        msg.textContent = "⏳ Попробуйте чуть позже.";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function openDonateModal() {
+      const body = document.getElementById("modalBody");
+      const starsBtns = state.stars_amounts.map(a => `<button class="btn-sec" onclick="payStar(${a}, this)">⭐ ${a} Stars</button>`).join("");
+      const sbpBlock = state.sbp_details
+        ? `<div style="margin-top:12px;padding:10px;background:var(--surface-2);border-radius:12px;font-size:13px;">💳 <b>СБП:</b><br><span style="user-select:all;color:var(--gold);">${esc(state.sbp_details)}</span></div>`
+        : "";
+      body.innerHTML = `
+        <h2 style="margin:0 0 6px;font-size:18px;">👑 VIP и поддержка</h2>
+        <div class="panel-vip" style="margin:10px 0;">
+          <div style="font-weight:800;font-size:14px;color:var(--gold);">👑 VIP-доступ (${state.vip_days} дн.)</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px;">Скачивание и пересылка видео без ограничений + значок VIP.</div>
+          <button class="btn-primary" style="margin-top:10px;" onclick="buyVip(this)">👑 Купить VIP · ⭐ ${state.vip_price_stars} Stars</button>
+        </div>
+        <div style="font-size:13px;color:var(--muted);margin-top:10px;">Или просто поддержать проект звёздами Telegram:</div>
+        <div class="stars-grid">${starsBtns}</div>
+        ${sbpBlock}
+        <div class="modal-actions">
+          <button class="btn-close" onclick="closeModal()">Закрыть</button>
+        </div>
+      `;
+      document.getElementById("modalBg").classList.add("open");
+    }
+
+    async function buyVip(btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ Создаю счёт...";
+      try {
+        const res = await api("/api/vip/buy", { method: "POST" });
+        if (tg && tg.openInvoice) {
+          tg.openInvoice(res.url, (status) => {
+            if (status === "paid") location.reload();
+          });
+        } else {
+          window.open(res.url, "_blank");
+        }
+      } catch (e) {
+        alert("Не удалось создать счёт. Попробуйте позже.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
+    async function payStar(amount, btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳...";
+      try {
+        const res = await api("/api/donate/star", { method: "POST", body: JSON.stringify({ amount }) });
+        if (tg && tg.openInvoice) tg.openInvoice(res.url);
+        else window.open(res.url, "_blank");
+      } catch (e) {
+        alert("Не удалось создать счёт. Попробуйте позже.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
+    function closeModal() { document.getElementById("modalBg").classList.remove("open"); }
+    document.getElementById("modalBg").addEventListener("click", (e) => { if (e.target.id === "modalBg") closeModal(); });
+
+    async function doFav(code) {
+      const res = await api("/api/fav", { method: "POST", body: JSON.stringify({ code }) });
+      const it = state.items.find(i => i.code === code);
+      if (it) it.is_fav = res.is_fav;
+      openModal(code); render();
+    }
+    async function doSub(code) {
+      const res = await api("/api/sub", { method: "POST", body: JSON.stringify({ code }) });
+      const it = state.items.find(i => i.code === code);
+      if (it) it.is_sub = res.is_sub;
+      openModal(code); render();
+    }
+    async function doRate(code, vote) {
+      const res = await api("/api/rate", { method: "POST", body: JSON.stringify({ code, vote }) });
+      const it = state.items.find(i => i.code === code);
+      if (it) { it.likes = res.likes; it.dislikes = res.dislikes; it.my_vote = res.my_vote; }
+      openModal(code); render();
+    }
+
+    document.getElementById("searchInput").addEventListener("input", (e) => { state.q = e.target.value; render(); });
+    document.querySelectorAll(".chip").forEach(btn => btn.addEventListener("click", () => {
+      document.querySelectorAll(".chip").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.cat = btn.dataset.cat;
+      render();
+    }));
+    document.querySelectorAll(".nav-btn").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+
+    (async () => {
+      try {
+        const data = await api("/api/bootstrap");
+        state.bot_username = data.bot_username;
+        state.profile = data.profile;
+        state.continue = data.continue || [];
+        state.items = data.items || [];
+        if (data.stars_amounts) state.stars_amounts = data.stars_amounts;
+        if (data.vip_price_stars) state.vip_price_stars = data.vip_price_stars;
+        if (data.vip_days) state.vip_days = data.vip_days;
+        state.sbp_details = data.sbp_details || "";
+        if (state.profile && state.profile.name) {
+          document.getElementById("greet").innerHTML = `Привет, ${esc(state.profile.name)}!${state.profile.is_vip ? '<span class="vip-pill">VIP</span>' : ' 🍿'}`;
+        }
+        const sp = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+        if (sp && sp.startsWith("duo_")) {
+          await duoJoin(sp.slice(4));
+        } else {
+          render();
+        }
+      } catch (err) {
+        document.getElementById("grid").innerHTML = `<div class="empty" style="grid-column:1/-1">Не удалось загрузить каталог. Попробуйте перезапустить приложение.</div>`;
+      }
+    })();
+  </script>
+  <script>
+    (function initSnow() {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const canvas = document.getElementById('snowCanvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      let w = 0, h = 0;
+      const flakes = [];
+      const COUNT = 28;
+      function resize() {
+        w = canvas.width = window.innerWidth;
+        h = canvas.height = window.innerHeight;
+      }
+      resize();
+      window.addEventListener('resize', resize);
+      for (let i = 0; i < COUNT; i++) {
+        flakes.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          r: Math.random() * 2.1 + 0.9,
+          vy: Math.random() * 0.65 + 0.3,
+          vx: (Math.random() - 0.5) * 0.35,
+          a: Math.random() * 0.45 + 0.25,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+      function tick() {
+        ctx.clearRect(0, 0, w, h);
+        for (const f of flakes) {
+          f.phase += 0.012;
+          f.y += f.vy;
+          f.x += f.vx + Math.sin(f.phase) * 0.25;
+          if (f.y > h + 6) { f.y = -6; f.x = Math.random() * w; }
+          if (f.x > w + 6) f.x = -6;
+          if (f.x < -6) f.x = w + 6;
+          ctx.beginPath();
+          ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(235, 245, 255, ${f.a})`;
+          ctx.fill();
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
